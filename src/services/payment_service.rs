@@ -1855,7 +1855,7 @@ pub async fn fetch_payment_refreshed(
             let upstream = fresh.status.to_uppercase();
             match upstream.as_str() {
                 "PAID" | "SETTLED" => {
-                    if let Err(e) = payment_repository::mark_paid(
+                    let marked = payment_repository::mark_paid(
                         graph,
                         payment_id,
                         fresh
@@ -1864,9 +1864,11 @@ pub async fn fetch_payment_refreshed(
                             .or(fresh.payment_channel.as_deref()),
                         fresh.payment_id.as_deref().or(Some(&fresh.id)),
                     )
-                    .await
-                    {
+                    .await;
+                    if let Err(e) = &marked {
                         warn!(error=%e, "xendit refresh: mark_paid failed");
+                    } else if matches!(marked, Ok(false)) {
+                        info!(payment_id=%payment_id, "xendit refresh: status moved on; paid ignored");
                     } else {
                         // Best-effort settle the linked FeeObligation.
                         let _ = settle_obligation_for_payment(graph, payment_id).await;
@@ -1954,9 +1956,16 @@ pub async fn handle_webhook(
 
     match normalized.as_str() {
         "PAID" | "SETTLED" => {
-            payment_repository::mark_paid(graph, payment_id, payment_method, receipt_ref)
-                .await
-                .map_err(ServiceError::failed("mark_paid failed"))?;
+            let applied =
+                payment_repository::mark_paid(graph, payment_id, payment_method, receipt_ref)
+                    .await
+                    .map_err(ServiceError::failed("mark_paid failed"))?;
+            if !applied {
+                // Late or redelivered callback for a payment that already left
+                // `pending` (expired, cancelled, manual review): acknowledge, no-op.
+                warn!(payment_id=%payment_id, status=%payment.status, "xendit webhook: paid ignored for non-pending payment");
+                return Ok(());
+            }
             // Also settle any FeeObligation linked via SETTLED_BY relationship
             settle_obligation_for_payment(graph, payment_id).await?;
             // And advance the Application lifecycle + per-child
@@ -1990,9 +1999,12 @@ pub async fn handle_webhook(
             }
         }
         "EXPIRED" => {
-            payment_repository::mark_status(graph, payment_id, "expired")
+            if !payment_repository::mark_status(graph, payment_id, "expired")
                 .await
-                .map_err(ServiceError::failed("mark_status failed"))?;
+                .map_err(ServiceError::failed("mark_status failed"))?
+            {
+                warn!(payment_id=%payment_id, status=%payment.status, "xendit webhook: expired ignored for non-pending payment");
+            }
         }
         "PENDING" => {
             // no-op; already pending

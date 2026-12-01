@@ -855,14 +855,19 @@ fn payment_from_row(row: &Row) -> Payment {
     }
 }
 
+/// Gateway paid transition. Only a `pending` payment becomes paid; an
+/// already-paid one is an idempotent replay (keeps `paid_at`). Any other
+/// status (expired, cancelled, manual-review states) is left untouched and
+/// `Ok(false)` is returned so callers skip the paid side effects.
 pub async fn mark_paid(
     graph: &Graph,
     payment_id: &str,
     payment_method: Option<&str>,
     receipt_ref: Option<&str>,
-) -> Result<(), neo4rs::Error> {
+) -> Result<bool, neo4rs::Error> {
     let q = Query::new(
         "MATCH (p:Payment {payment_id:$payment_id}) \
+         WHERE p.status IN ['pending','paid'] \
          WITH p, p.status AS previous_status \
          SET p.status = 'paid', p.paid_at = CASE WHEN previous_status='paid' THEN p.paid_at ELSE datetime() END, \
              p.receipt_email_status = CASE WHEN previous_status='pending' AND p.payment_type='application_fee' THEN coalesce(p.receipt_email_status,'queued') ELSE p.receipt_email_status END, \
@@ -889,23 +894,26 @@ pub async fn mark_paid(
         receipt_ref.map(|s| s.to_string()).unwrap_or_default(),
     );
     let mut result = graph.execute(q).await?;
-    let _ = result.next().await?;
-    Ok(())
+    Ok(result.next().await?.is_some())
 }
 
+/// Gateway terminal transition (e.g. `expired`). Only a `pending` payment
+/// moves; a late callback can never overwrite `paid` or a manual-review
+/// state. Returns whether the payment changed.
 pub async fn mark_status(
     graph: &Graph,
     payment_id: &str,
     status: &str,
-) -> Result<(), neo4rs::Error> {
+) -> Result<bool, neo4rs::Error> {
     let q = Query::new(
-        "MATCH (p:Payment {payment_id:$payment_id}) SET p.status = $status RETURN p".to_string(),
+        "MATCH (p:Payment {payment_id:$payment_id}) WHERE p.status = 'pending' \
+         SET p.status = $status, p.updated_at = datetime() RETURN p"
+            .to_string(),
     )
     .param("payment_id", payment_id.to_string())
     .param("status", status.to_string());
     let mut result = graph.execute(q).await?;
-    let _ = result.next().await?;
-    Ok(())
+    Ok(result.next().await?.is_some())
 }
 
 pub async fn has_duplicate_proof_hash(
@@ -1553,6 +1561,83 @@ mod review_queue_contract_tests {
                 .unwrap()
                 .is_empty()
         );
+        graph
+            .run(
+                Query::new("MATCH (n {tenant_id:$tenant}) DETACH DELETE n".into())
+                    .param("tenant", tenant),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod gateway_transition_tests {
+    use super::*;
+
+    async fn status_of(graph: &Graph, id: &str) -> String {
+        let mut rows = graph
+            .execute(
+                Query::new("MATCH (p:Payment {payment_id:$id}) RETURN p.status AS s".into())
+                    .param("id", id.to_string()),
+            )
+            .await
+            .unwrap();
+        rows.next().await.unwrap().unwrap().get("s").unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires disposable ADMISSIONS_TEST_NEO4J_URI"]
+    async fn late_gateway_callbacks_never_reopen_or_overwrite_a_settled_payment() {
+        let graph = Graph::new(
+            &std::env::var("ADMISSIONS_TEST_NEO4J_URI").unwrap(),
+            "neo4j",
+            "test",
+        )
+        .await
+        .unwrap();
+        let tenant = format!("gateway-test-{}", uuid::Uuid::new_v4());
+        let id = |name: &str| format!("{tenant}-{name}");
+        graph
+            .run(
+                Query::new(
+                    "UNWIND $rows AS row CREATE (:Payment {tenant_id:$tenant, payment_id:row[0], status:row[1], payment_type:'term_fee'})"
+                        .into(),
+                )
+                .param("tenant", tenant.clone())
+                .param(
+                    "rows",
+                    vec![
+                        vec![id("pending"), "pending".to_string()],
+                        vec![id("paid"), "paid".to_string()],
+                        vec![id("expired"), "expired".to_string()],
+                        vec![id("review"), "pending_verification".to_string()],
+                    ],
+                ),
+            )
+            .await
+            .unwrap();
+
+        // EXPIRED after paid is a no-op; paid after expired/manual review too.
+        assert!(!mark_status(&graph, &id("paid"), "expired").await.unwrap());
+        assert_eq!(status_of(&graph, &id("paid")).await, "paid");
+        assert!(!mark_paid(&graph, &id("expired"), None, None).await.unwrap());
+        assert_eq!(status_of(&graph, &id("expired")).await, "expired");
+        assert!(!mark_paid(&graph, &id("review"), None, None).await.unwrap());
+        assert_eq!(
+            status_of(&graph, &id("review")).await,
+            "pending_verification"
+        );
+        assert!(!mark_status(&graph, &id("review"), "expired").await.unwrap());
+
+        // pending moves once; a redelivered PAID stays an idempotent success.
+        assert!(mark_paid(&graph, &id("pending"), None, None).await.unwrap());
+        assert!(mark_paid(&graph, &id("pending"), None, None).await.unwrap());
+        assert!(!mark_status(&graph, &id("pending"), "expired")
+            .await
+            .unwrap());
+        assert_eq!(status_of(&graph, &id("pending")).await, "paid");
+
         graph
             .run(
                 Query::new("MATCH (n {tenant_id:$tenant}) DETACH DELETE n".into())

@@ -789,19 +789,8 @@ pub async fn create_invoice(
                 )
             })?;
 
-    // 3b) Count students.
-    //     application_fee: charged per-child for the *whole* application
-    //                      (2 kids in one Lead → 2 × fee).
-    //     enrolment_fee:   per-child (one offer → one invoice → one kid).
-    //                      admissionId here is the Student id itself.
-    //     Detect by prefix — STU- means we treat it as a single-student
-    //     invoice; anything else is the Lead-wide application fee.
-    let is_student_scoped = admission_id.starts_with("STU-") || payment_type == "enrolment_fee";
-    let student_count = if is_student_scoped {
-        1_i64
-    } else {
-        count_students_for_lead(&ctx.graph, admission_id).await?
-    };
+    // 3b) Count the students this Lead-level payment covers (see payable_student_count).
+    let student_count = payable_student_count(&ctx.graph, &lead.lead_id, payment_type).await?;
     if student_count == 0 {
         return Err(
             "no students registered for this application — add at least one student before paying"
@@ -1008,12 +997,7 @@ pub async fn create_manual_payment(
                 )
             })?;
 
-    let is_student_scoped = admission_id.starts_with("STU-") || payment_type == "enrolment_fee";
-    let student_count = if is_student_scoped {
-        1_i64
-    } else {
-        count_students_for_lead(&ctx.graph, &lead.lead_id).await?
-    };
+    let student_count = payable_student_count(&ctx.graph, &lead.lead_id, payment_type).await?;
     if student_count == 0 {
         return Err(
             "no students registered for this application — add at least one student before paying"
@@ -1129,14 +1113,8 @@ pub async fn preview_invoice(
             )
         })?;
 
-    // Same per-student-scope rule as create_invoice: Student id or
-    // enrolment_fee → always 1; Lead id + application_fee → count kids.
-    let is_student_scoped = admission_id.starts_with("STU-") || payment_type == "enrolment_fee";
-    let student_count = if is_student_scoped {
-        1_i64
-    } else {
-        count_students_for_lead(graph, admission_id).await?
-    };
+    // Same count as create_invoice and create_manual_payment.
+    let student_count = payable_student_count(graph, &lead.lead_id, payment_type).await?;
     let calculation = calculate_payment(
         graph,
         &lead.lead_id,
@@ -1601,12 +1579,7 @@ async fn set_application_status_for_lead(
 /// Idempotent via MERGE; if the kid is already enrolled the query
 /// no-ops.
 async fn cascade_students_on_enrolment_paid(graph: &Graph, lead_id: &str) {
-    let q = Query::new(
-        "MATCH (:Lead {lead_id: $lead_id})-[:HAS_STUDENT]->(s:Student) \
-         MATCH (s)-[:HAS_OFFER]->(o:Offer)-[:ACCEPTED_VIA]->(a:OfferAcceptance) \
-         WHERE coalesce(s.applicantStatus, '') IN ['documents_verified','offer_accepted'] \
-           AND o.status='accepted' AND a.status='accepted' \
-           AND EXISTS { MATCH (s)-[:REQUIRES_DOCUMENT]->(:DocumentRequest {request_type:'application_document_pack',status:'approved'}) } \
+    let q = Query::new([ENROLMENT_READY_STUDENTS, " \
          WITH s, o, randomUUID() AS uid, toString(date().year) AS yyyy \
          MERGE (e:EnrolledStudent {applicant_student_id: s.studentId}) \
          ON CREATE SET e.student_id = 'STU-' + uid, \
@@ -1620,8 +1593,8 @@ async fn cascade_students_on_enrolment_paid(graph: &Graph, lead_id: &str) {
          ON MATCH SET e.updated_at = datetime() \
          MERGE (s)-[:ENROLLED_AS]->(e) \
          SET s.applicantStatus = 'handed_to_sis', s.updatedAt = datetime() \
-         RETURN count(s) AS enrolled_count".to_string(),
-    )
+         RETURN count(s) AS enrolled_count"]
+        .concat())
     .param("lead_id", lead_id.to_string());
     match graph.execute(q).await {
         Ok(mut res) => {
@@ -1655,11 +1628,31 @@ async fn cascade_students_to_test_pending(graph: &Graph, lead_id: &str, payment_
     }
 }
 
-async fn count_students_for_lead(graph: &Graph, admission_id: &str) -> Result<i64, ServiceError> {
-    let q = Query::new(
-        "MATCH (l:Lead {lead_id:$id})-[:HAS_STUDENT]->(s:Student) RETURN count(s) AS n".to_string(),
-    )
-    .param("id", admission_id.to_string());
+/// Lead children `cascade_students_on_enrolment_paid` enrols (binds `s` and `o`).
+const ENROLMENT_READY_STUDENTS: &str =
+    "MATCH (:Lead {lead_id: $lead_id})-[:HAS_STUDENT]->(s:Student) \
+     MATCH (s)-[:HAS_OFFER]->(o:Offer)-[:ACCEPTED_VIA]->(a:OfferAcceptance) \
+     WHERE coalesce(s.applicantStatus, '') IN ['documents_verified','offer_accepted'] \
+       AND o.status='accepted' AND a.status='accepted' \
+       AND EXISTS { MATCH (s)-[:REQUIRES_DOCUMENT]->(:DocumentRequest {request_type:'application_document_pack',status:'approved'}) }";
+
+/// How many students a Lead-level payment is priced for. Payments live on the
+/// resolved Lead and approval cascades over its children, so the count comes from
+/// the Lead and the payment type only, never from the id the caller sent (bug hunt
+/// PAY-1: a child's `STU-` id used to price N children as one).
+/// shortcut: enrolment_fee counts children ready now; one who becomes ready before
+/// approval is also enrolled. Upgrade to a per-student payment if that fee returns.
+async fn payable_student_count(
+    graph: &Graph,
+    lead_id: &str,
+    payment_type: &str,
+) -> Result<i64, ServiceError> {
+    let cypher = if payment_type == "enrolment_fee" {
+        format!("{ENROLMENT_READY_STUDENTS} RETURN count(DISTINCT s) AS n")
+    } else {
+        "MATCH (:Lead {lead_id:$lead_id})-[:HAS_STUDENT]->(s:Student) RETURN count(s) AS n".to_string()
+    };
+    let q = Query::new(cypher).param("lead_id", lead_id.to_string());
     let mut result = graph
         .execute(q)
         .await

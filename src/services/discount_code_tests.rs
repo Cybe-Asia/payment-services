@@ -315,7 +315,7 @@ async fn the_invoice_records_the_discount_code_and_is_not_recalculated_afterward
                     email:'parent@example.invalid', target_school_preference:$school, dc_test:$tag, \
                     reference_code:$marketing, reference_code_status:'verified', \
                     discount_code:$code, discount_code_status:'verified'}) \
-                 CREATE (l)-[:HAS_STUDENT]->(:Student {studentId:$tag + '-1', dc_test:$tag}) \
+                 CREATE (l)-[:HAS_STUDENT]->(:Student {studentId:'STU-' + $tag + '-1', dc_test:$tag}) \
                  CREATE (l)-[:HAS_STUDENT]->(:Student {studentId:$tag + '-2', dc_test:$tag}) \
                  CREATE (:School {school_id:$school, school_code:$school, tenant_id:$tenant, dc_test:$tag}) \
                     -[:HAS_FEE_STRUCTURE]->(:FeeStructure {fee_structure_id:$tag, tenant_id:$tenant, \
@@ -364,6 +364,11 @@ async fn the_invoice_records_the_discount_code_and_is_not_recalculated_afterward
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0].1, 2_666_666);
     assert_eq!(lines[1], (format!("Discount code ({code})"), -399_999));
+    // A child's own id prices the whole Lead too (bug hunt PAY-1).
+    let by_child = preview_invoice(&graph, &tenant, &format!("STU-{tag}-1"), "application_fee")
+        .await
+        .unwrap();
+    assert_eq!((by_child.student_count, by_child.net_amount), (2, 2_266_667));
 
     let xendit = crate::clients::xendit::XenditClient::new("http://127.0.0.1:1", "", "", "");
     let context = || PaymentContext {
@@ -379,7 +384,8 @@ async fn the_invoice_records_the_discount_code_and_is_not_recalculated_afterward
             instructions: "Synthetic fixture, do not transfer".into(),
         },
     };
-    let issued = create_manual_payment(context(), &lead, "application_fee", None)
+    // Issued through a child's id: still priced, and stored, for the whole Lead.
+    let issued = create_manual_payment(context(), &format!("STU-{tag}-1"), "application_fee", None)
         .await
         .unwrap()
         .payment;

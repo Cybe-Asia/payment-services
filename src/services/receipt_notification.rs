@@ -40,7 +40,7 @@ async fn deliver_batch(
             let sent = if let Some(payment) = payment.filter(|_| !email.trim().is_empty()) {
                 let (subject, body, html) = receipt_content(&payment, &state.frontend_url);
                 state.notification_post(client, "/api/email/v1/send")
-                    .json(&serde_json::json!({"idempotencyKey":format!("receipt:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html}))
+                    .json(&serde_json::json!({"tenantId":tenant,"idempotencyKey":format!("receipt:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html}))
                     .send().await.map(|r|r.status().is_success()).unwrap_or(false)
             } else {
                 false

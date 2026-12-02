@@ -48,6 +48,10 @@ pub struct Config {
     pub school_billing_return_url: Option<String>,
     pub notification_activated_at: Option<String>,
     pub notification_recipient_allowlist: Option<String>,
+    /// ADR 0029 (`utils::tenancy`): `TENANT_ID` allow-list, never a default tenant; SIS registry origin and token.
+    pub tenant_id: Option<String>,
+    pub tenant_registry_url: Option<String>,
+    pub tenant_registry_read_token: Option<String>,
 }
 
 pub fn load() -> Config {
@@ -181,6 +185,9 @@ pub fn load() -> Config {
         school_billing_return_url: env::var("SCHOOL_BILLING_RETURN_URL").ok(),
         notification_activated_at: env::var("NOTIFICATION_ACTIVATED_AT").ok(),
         notification_recipient_allowlist: env::var("NOTIFICATION_RECIPIENT_ALLOWLIST").ok(),
+        tenant_id: env::var("TENANT_ID").ok(),
+        tenant_registry_url: env::var("TENANT_REGISTRY_URL").ok(),
+        tenant_registry_read_token: env::var("TENANT_REGISTRY_READ_TOKEN").ok(),
     }
 }
 

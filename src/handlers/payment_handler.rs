@@ -1783,7 +1783,13 @@ async fn queue_staff_review_notification(
     );
 
     for recipient in recipients {
-        dispatch_email_notification(state, recipient, subject.clone(), body.clone());
+        dispatch_email_notification(
+            state,
+            &payment.tenant_id,
+            recipient,
+            subject.clone(),
+            body.clone(),
+        );
     }
 }
 
@@ -1890,12 +1896,19 @@ async fn queue_payment_status_notification(
         if channel == payment_service::NOTIFICATION_CHANNEL_EMAIL {
             dispatch_email_notification(
                 state,
+                &payment.tenant_id,
                 context.email.clone(),
                 payment_email_subject(payment, event, &context),
                 body,
             );
         } else if channel == payment_service::NOTIFICATION_CHANNEL_WHATSAPP {
-            dispatch_whatsapp_notification(state, context.whatsapp.clone(), event, body);
+            dispatch_whatsapp_notification(
+                state,
+                &payment.tenant_id,
+                context.whatsapp.clone(),
+                event,
+                body,
+            );
         }
     }
 }
@@ -1969,15 +1982,24 @@ fn payment_email_subject(
     }
 }
 
-fn dispatch_email_notification(state: &AppState, email: String, subject: String, body: String) {
+/// ADR 0029 T7: `tenant` is the payment's; notification-services sends only for a named tenant.
+fn dispatch_email_notification(
+    state: &AppState,
+    tenant: &str,
+    email: String,
+    subject: String,
+    body: String,
+) {
     if email.trim().is_empty() || body.trim().is_empty() {
         return;
     }
     let html = body_to_html(&body);
     let request = state.notification_post(&state.http_client, "/api/email/v1/send");
+    let tenant = tenant.to_string();
     tokio::spawn(async move {
         let response = request
             .json(&serde_json::json!({
+                "tenantId": tenant,
                 "email": email,
                 "subject": subject,
                 "body": body,
@@ -2000,15 +2022,23 @@ fn dispatch_email_notification(state: &AppState, email: String, subject: String,
     });
 }
 
-fn dispatch_whatsapp_notification(state: &AppState, to: String, event: &str, body: String) {
+fn dispatch_whatsapp_notification(
+    state: &AppState,
+    tenant: &str,
+    to: String,
+    event: &str,
+    body: String,
+) {
     if to.trim().is_empty() || body.trim().is_empty() {
         return;
     }
     let request = state.notification_post(&state.http_client, "/api/whatsapp/v1/send");
     let event = event.to_string();
+    let tenant = tenant.to_string();
     tokio::spawn(async move {
         let response = request
             .json(&serde_json::json!({
+                "tenantId": tenant,
                 "to": to,
                 "body": body,
                 "event": event,

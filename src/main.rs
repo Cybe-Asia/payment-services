@@ -128,7 +128,8 @@ async fn main() {
         return;
     }
     let cfg = load();
-    utils::tenancy::init(utils::tenancy::Tenancy::from_env(
+    utils::tenancy::init(utils::tenancy::Tenancy::from_config(
+        &cfg,
         clients::outbound_http_client(),
     ));
     let bootstrap = bootstrap_enabled(std::env::var("PAYMENT_BOOTSTRAP_ENABLED").ok().as_deref())

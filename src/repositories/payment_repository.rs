@@ -819,7 +819,10 @@ async fn find_by(
 fn payment_from_row(row: &Row) -> Payment {
     Payment {
         payment_id: row.get("payment_id").unwrap_or_default(),
-        tenant_id: row.get("tenant_id").unwrap_or_default(),
+        // Payments saved before ADR 0029 without a tenant belong to TENANT-001.
+        tenant_id: row
+            .get("tenant_id")
+            .unwrap_or_else(|| crate::utils::tenancy::LEGACY_TENANT_ID.to_string()),
         payment_type: row.get("payment_type").unwrap_or_default(),
         status: row.get("status").unwrap_or_default(),
         amount: row.get::<i64>("amount").unwrap_or_default(),

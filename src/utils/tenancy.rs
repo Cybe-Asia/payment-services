@@ -83,7 +83,12 @@ pub fn current() -> &'static Tenancy {
                 ],
             )
         } else {
-            Tenancy::from_env(reqwest::Client::new())
+            // `init` runs first in main; fail closed if it did not.
+            Tenancy {
+                allow: None,
+                source: Source::Off,
+                cache: Mutex::default(),
+            }
         }
     })
 }
@@ -120,18 +125,18 @@ pub fn request_host(headers: &HeaderMap) -> Option<String> {
 
 impl Tenancy {
     /// `TENANT_REGISTRY_URL` (SIS origin) + `TENANT_REGISTRY_READ_TOKEN`, and
-    /// the optional `TENANT_ID` allow-list.
-    pub fn from_env(http: reqwest::Client) -> Self {
-        let var = |name: &str| {
-            std::env::var(name)
-                .ok()
+    /// the optional `TENANT_ID` allow-list (read in `config`).
+    pub fn from_config(cfg: &crate::config::config::Config, http: reqwest::Client) -> Self {
+        let var = |value: &Option<String>| {
+            value
+                .as_deref()
                 .map(|v| v.trim().trim_end_matches('/').to_string())
                 .filter(|v| !v.is_empty())
         };
-        let allow = var("TENANT_ID").and_then(|raw| allow_list(&raw));
+        let allow = var(&cfg.tenant_id).and_then(|raw| allow_list(&raw));
         let source = match (
-            var("TENANT_REGISTRY_URL"),
-            var("TENANT_REGISTRY_READ_TOKEN"),
+            var(&cfg.tenant_registry_url),
+            var(&cfg.tenant_registry_read_token),
         ) {
             (Some(base), Some(token)) if base.starts_with("http") => {
                 Source::Registry { base, token, http }
@@ -190,7 +195,7 @@ impl Tenancy {
     }
 
     async fn lookup(&self, key: &str) -> Result<Option<Entry>, TenantError> {
-        if let Some((at, entry)) = self.cache.lock().unwrap().get(key) {
+        if let Some((at, entry)) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
             if at.elapsed() < TTL {
                 return Ok(entry.clone());
             }
@@ -257,7 +262,7 @@ impl Tenancy {
         };
         self.cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(key.to_string(), (Instant::now(), entry.clone()));
         Ok(entry)
     }

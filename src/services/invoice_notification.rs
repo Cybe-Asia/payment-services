@@ -110,7 +110,7 @@ async fn deliver_batch(
                 let (subject, body) = invoice_content(&payment, &state.frontend_url);
                 let html = crate::utils::branded_email::branded_html(&body, &state.frontend_url);
                 state.notification_post(client, "/api/email/v1/send")
-                    .json(&serde_json::json!({"idempotencyKey":format!("invoice:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html}))
+                    .json(&serde_json::json!({"tenantId":tenant,"idempotencyKey":format!("invoice:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html}))
                     .send().await.map(|r|r.status().is_success()).unwrap_or(false)
             } else {
                 false

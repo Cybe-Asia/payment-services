@@ -1,0 +1,10 @@
+# Dependency advisories assessed as unreachable (docs/qa/2026-12-01-bughunt-round2/dependencies.md in the Digital Schools workspace).
+# Read by the "Dependency advisory gate" workflow step and tools/dependency-audit/run.sh. Each entry
+# stops applying at expired_at (the review date); re-assess or upgrade before then.
+vulnerabilities:
+  - id: GHSA-82j2-j2ch-gfr8
+    statement: rustls-webpki is used for outbound TLS only and CRL checking is not configured, so the malformed-CRL panic is unreachable
+    expired_at: 2027-03-02
+  - id: CVE-2026-115905
+    statement: zip (GHSA-m665-v7pm-7grj) is only used by the utoipa-swagger-ui build script on its own bundled archive, not at runtime
+    expired_at: 2027-03-02

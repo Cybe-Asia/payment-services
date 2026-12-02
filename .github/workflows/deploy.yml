@@ -15,6 +15,32 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           lfs: false
+      # Lockfile advisories: print all, then fail on High/Critical that have a fixed version unless
+      # .trivyignore.yaml lists them with a reason and review date (expired entries fail again).
+      - name: Dependency advisories
+        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e
+        with:
+          version: v0.72.0
+          scan-type: fs
+          scan-ref: Cargo.lock
+          scanners: vuln
+          exit-code: '0'
+          cache: 'false'
+          cache-dir: ${{ runner.temp }}/trivy-dependencies
+      - name: Dependency advisory gate
+        uses: aquasecurity/trivy-action@c03d123cb480c08c69b054af418ea5e69fe6e57e
+        with:
+          version: v0.72.0
+          skip-setup-trivy: true
+          scan-type: fs
+          scan-ref: Cargo.lock
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          trivyignores: .trivyignore.yaml
+          exit-code: '1'
+          cache: 'false'
+          cache-dir: ${{ runner.temp }}/trivy-dependencies
       - name: Freeze source and release identity
         id: release
         shell: bash

@@ -41,6 +41,51 @@ impl From<TenantError> for (StatusCode, String) {
 struct Entry {
     id: String,
     serving: bool,
+    /// The registry answer (brand, schools; sis-services `docs/TENANT_REGISTRY.md`).
+    record: serde_json::Value,
+}
+/// A school the registry lists under a tenant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct School {
+    pub id: String,
+    pub code: String,
+}
+
+impl School {
+    /// True when `value` names this school by id (`SCH-IISS`) or code (`IISS`), any case.
+    pub fn matches(&self, value: &str) -> bool {
+        let value = value.trim();
+        value.eq_ignore_ascii_case(&self.id)
+            || (!self.code.is_empty() && value.eq_ignore_ascii_case(&self.code))
+    }
+}
+
+/// TENANT-001 as the SIS registry migration registers it (sis-services `docs/TENANT_REGISTRY.md`).
+/// shortcut: answers only while a deployment has no registry env (and in tests); delete once gitops sets TENANT_REGISTRY_URL everywhere.
+fn legacy_record() -> serde_json::Value {
+    serde_json::json!({
+        "tenantId": LEGACY_TENANT_ID, "name": "IIEC", "status": "active",
+        "brand": {"displayName": "International Islamic Education Council", "logoUrl": "/brand/iiec-logo.png", "shortName": "TWSI",
+                  "primaryColor": "#0b6e4f", "secondaryColor": "#2b4162", "accentColor": "#e1c15a"},
+        "schools": [
+            {"schoolId": "SCH-IISS", "name": "International Islamic Secondary School", "code": "IISS",
+             "gradeFrom": 7, "gradeTo": 9, "status": "active"},
+            {"schoolId": "SCH-IIHS", "name": "International Islamic High School", "code": "IIHS",
+             "gradeFrom": 10, "gradeTo": 12, "status": "active"}
+        ]
+    })
+}
+
+/// Test registry: every tenant looks like TENANT-001 (same school codes) under its own id and name.
+fn fixed_record(id: &str) -> serde_json::Value {
+    let mut record = legacy_record();
+    if id != LEGACY_TENANT_ID {
+        record["tenantId"] = id.into();
+        record["name"] = id.into();
+        record["brand"]["shortName"] = id.into();
+        record["brand"]["logoUrl"] = serde_json::Value::Null;
+    }
+    record
 }
 
 enum Source {
@@ -195,7 +240,12 @@ impl Tenancy {
     }
 
     async fn lookup(&self, key: &str) -> Result<Option<Entry>, TenantError> {
-        if let Some((at, entry)) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(key) {
+        if let Some((at, entry)) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
             if at.elapsed() < TTL {
                 return Ok(entry.clone());
             }
@@ -212,6 +262,7 @@ impl Tenancy {
                 .map(|(id, _, serving)| Entry {
                     id: id.clone(),
                     serving: *serving,
+                    record: fixed_record(id),
                 })
                 .or_else(|| {
                     // A `*` entry serves any id, and host `<id>.tenant.test` (graph tests' random tenants).
@@ -224,6 +275,7 @@ impl Tenancy {
                     Some(Entry {
                         id: id.to_string(),
                         serving: true,
+                        record: fixed_record(id),
                     })
                 }),
             Source::Registry { base, token, http } => {
@@ -251,6 +303,7 @@ impl Tenancy {
                         Some(Entry {
                             id: id.to_string(),
                             serving: SERVING.contains(&status),
+                            record: body.clone(),
                         })
                     }
                     code => {
@@ -287,6 +340,49 @@ impl Tenancy {
             }
             None => Err(TenantError::Unknown),
         }
+    }
+
+    /// The registry record of a serving, allowed tenant: name, brand, schools.
+    pub async fn record(&self, id: &str) -> Result<serde_json::Value, TenantError> {
+        match self.lookup(&format!("id:{id}")).await? {
+            Some(entry) => {
+                self.admit(entry.clone())?;
+                Ok(entry.record)
+            }
+            None if matches!(self.source, Source::Off)
+                && id == LEGACY_TENANT_ID
+                && self.sole() == Some(id) =>
+            {
+                Ok(legacy_record())
+            }
+            None => Err(TenantError::Unknown),
+        }
+    }
+
+    /// The tenant's active schools in the registry.
+    pub async fn schools(&self, id: &str) -> Result<Vec<School>, TenantError> {
+        let record = self.record(id).await?;
+        Ok(record["schools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["status"].as_str().is_none_or(|status| status == "active"))
+            .filter_map(|s| {
+                Some(School {
+                    id: s["schoolId"].as_str()?.to_string(),
+                    code: s["code"].as_str().unwrap_or_default().to_string(),
+                })
+            })
+            .collect())
+    }
+
+    /// The tenant's registry school named by id or code; `None` when it has no such school.
+    pub async fn school(&self, id: &str, value: &str) -> Result<Option<School>, TenantError> {
+        Ok(self
+            .schools(id)
+            .await?
+            .into_iter()
+            .find(|s| s.matches(value)))
     }
 
     /// Tenant of the request host; `None` when no host or an unknown one.
@@ -374,6 +470,17 @@ pub async fn worker_tenants(graph: &neo4rs::Graph) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invoice_school_resolves_from_the_registry() {
+        let t = current();
+        let iiss = t.school(LEGACY_TENANT_ID, "IISS").await.unwrap().unwrap();
+        assert_eq!(iiss.id, "SCH-IISS");
+        assert_eq!(t.school(LEGACY_TENANT_ID, "sch-iihs").await.unwrap().unwrap().id, "SCH-IIHS");
+        assert_eq!(t.school(LEGACY_TENANT_ID, "").await.unwrap(), None);
+        assert_eq!(t.school(LEGACY_TENANT_ID, "IIBS").await.unwrap(), None);
+        assert_eq!(t.record("TENANT-B").await.unwrap()["name"], "TENANT-B");
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();

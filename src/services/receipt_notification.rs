@@ -30,6 +30,10 @@ async fn deliver_batch(
     client: &reqwest::Client,
 ) -> Result<(), neo4rs::Error> {
     for tenant in &crate::utils::tenancy::worker_tenants(graph).await {
+        // Registry unavailable: leave this tenant's receipts queued for the next round.
+        let Ok(brand) = crate::utils::branded_email::Brand::of(tenant).await else {
+            continue;
+        };
         let ids = receipt_notification_repository::pending_ids(graph, tenant, guard).await?;
         for id in ids {
             let nonce = uuid::Uuid::new_v4().to_string();
@@ -38,7 +42,7 @@ async fn deliver_batch(
             };
             let payment = payment_repository::find_by_id_for_tenant(graph, &id, tenant).await?;
             let sent = if let Some(payment) = payment.filter(|_| !email.trim().is_empty()) {
-                let (subject, body, html) = receipt_content(&payment, &state.frontend_url);
+                let (subject, body, html) = receipt_content(&brand, &payment, &state.frontend_url);
                 state.notification_post(client, "/api/email/v1/send")
                     .json(&serde_json::json!({"tenantId":tenant,"idempotencyKey":format!("receipt:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html}))
                     .send().await.map(|r|r.status().is_success()).unwrap_or(false)
@@ -67,7 +71,12 @@ fn money(currency: &str, amount: i64) -> String {
     )
 }
 
-fn receipt_content(payment: &Payment, frontend: &str) -> (String, String, String) {
+fn receipt_content(
+    brand: &crate::utils::branded_email::Brand,
+    payment: &Payment,
+    frontend: &str,
+) -> (String, String, String) {
+    let name = &brand.name;
     let reference = payment
         .invoice_ref
         .as_deref()
@@ -89,10 +98,10 @@ fn receipt_content(payment: &Payment, frontend: &str) -> (String, String, String
         })
         .unwrap_or_else(|_| paid_at.to_string());
     let verified = payment.amount_verified.unwrap_or(payment.amount);
-    let body = format!("IIEC School\nPEMBAYARAN TERVERIFIKASI — INVOICE LUNAS\n\nPembayaran application fee (biaya pendaftaran) telah terverifikasi.\n\nNomor invoice/referensi: {reference}\nID pembayaran: {}\nTotal tagihan: {}\nJumlah terverifikasi: {}\nTanggal verifikasi/pembayaran: {paid_at}\nStatus: LUNAS\n\nKode tes untuk setiap anak akan dikirim dalam email terpisah ketika akses tes siap. Anda juga dapat membuka atau memilih tes melalui portal parent.\n\nBuka portal: {portal}\n\nSimpan email ini sebagai catatan pembayaran application fee IIEC.", payment.payment_id,money(&payment.currency,payment.amount),money(&payment.currency,verified));
-    let html = crate::utils::branded_email::branded_html(&body, frontend);
+    let body = format!("{name} School\nPEMBAYARAN TERVERIFIKASI — INVOICE LUNAS\n\nPembayaran application fee (biaya pendaftaran) telah terverifikasi.\n\nNomor invoice/referensi: {reference}\nID pembayaran: {}\nTotal tagihan: {}\nJumlah terverifikasi: {}\nTanggal verifikasi/pembayaran: {paid_at}\nStatus: LUNAS\n\nKode tes untuk setiap anak akan dikirim dalam email terpisah ketika akses tes siap. Anda juga dapat membuka atau memilih tes melalui portal parent.\n\nBuka portal: {portal}\n\nSimpan email ini sebagai catatan pembayaran application fee {name}.", payment.payment_id,money(&payment.currency,payment.amount),money(&payment.currency,verified));
+    let html = crate::utils::branded_email::branded_html(brand, &body, frontend);
     (
-        format!("IIEC — Pembayaran application fee terverifikasi | {reference}"),
+        format!("{name} — Pembayaran application fee terverifikasi | {reference}"),
         body,
         html,
     )
@@ -217,10 +226,46 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn tenant_001_receipt_is_unchanged() {
+        use sha2::{Digest, Sha256};
+        let brand = crate::utils::branded_email::Brand::of(crate::utils::tenancy::LEGACY_TENANT_ID)
+            .await
+            .unwrap();
+        let payment: Payment = serde_json::from_value(serde_json::json!({"paymentId":"PAY-test", "tenantId":"TENANT-001", "paymentType":"application_fee", "status":"paid", "amount":2200000, "amountVerified":2100000, "currency":"IDR", "invoiceRef":"INV-<test>", "paidAt":"2026-09-12T10:00:00Z"})).unwrap();
+        let (a, b, c) = receipt_content(&brand, &payment, "https://school.test/");
+        // SHA-256 of subject, text and HTML the pre-ADR 0029 code produced.
+        assert_eq!(
+            hex::encode(Sha256::digest(format!("{a}\u{0}{b}\u{0}{c}").as_bytes())),
+            "416effba43f496e8099a9b7f1505dcbaa23752d5827afd7eb76f7e3f6e5cfd64"
+        );
+    }
+
     #[test]
-    fn receipt_has_invoice_reference_verified_amount_and_separate_test_email() {
+    fn another_tenant_receipt_carries_its_own_brand() {
+        let brand = crate::utils::branded_email::Brand::from_record(&serde_json::json!({
+            "name": "Contoh", "brand": {"logoUrl": "https://cdn.contoh.id/logo.png", "emailColour": "#336699"}
+        }))
+        .unwrap();
+        let payment: Payment = serde_json::from_value(serde_json::json!({"paymentId":"PAY-test", "tenantId":"TENANT-B", "paymentType":"application_fee", "status":"paid", "amount":1, "currency":"IDR", "invoiceRef":"INV-1"})).unwrap();
+        let (subject, body, html) = receipt_content(&brand, &payment, "https://school.test");
+        assert!(subject.starts_with("Contoh — ") && body.starts_with("Contoh School\n"));
+        assert!(html.contains("https://cdn.contoh.id/logo.png") && html.contains("#336699"));
+        for other in ["IIEC", "iiec", "#16273b"] {
+            assert!(
+                !subject.contains(other) && !body.contains(other) && !html.contains(other),
+                "{other}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_has_invoice_reference_verified_amount_and_separate_test_email() {
+        let brand = crate::utils::branded_email::Brand::of(crate::utils::tenancy::LEGACY_TENANT_ID)
+            .await
+            .unwrap();
         let payment: Payment = serde_json::from_value(serde_json::json!({"paymentId":"PAY-test", "tenantId":"test", "paymentType":"application_fee", "status":"paid", "amount":2200000, "amountVerified":2200000, "currency":"IDR", "invoiceRef":"INV-<test>", "paidAt":"2026-09-12T10:00:00Z"})).unwrap();
-        let (subject, body, html) = receipt_content(&payment, "https://school.test");
+        let (subject, body, html) = receipt_content(&brand, &payment, "https://school.test");
         assert!(subject.contains("terverifikasi"));
         assert!(html.contains("/brand/iiec-logo.png"));
         if let Ok(path) = std::env::var("EMAIL_PREVIEW_PATH") {

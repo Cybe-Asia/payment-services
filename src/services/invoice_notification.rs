@@ -29,7 +29,7 @@ async fn claim(
     guard: &ActivationGuard,
     id: &str,
     nonce: &str,
-) -> Result<Option<String>, neo4rs::Error> {
+) -> Result<Option<(String, String)>, neo4rs::Error> {
     let mut rows = graph.execute(query(
         "MATCH (l:Lead {tenant_id:$tenant})-[:MADE_PAYMENT]->(p:Payment {tenant_id:$tenant,payment_id:$id})
          SET p.invoice_email_lock=coalesce(p.invoice_email_lock,0)+1
@@ -42,13 +42,15 @@ async fn claim(
          SET p.invoice_email_status='sending',p.invoice_email_nonce=$nonce,
              p.invoice_email_attempts=coalesce(p.invoice_email_attempts,0)+1,
              p.invoice_email_next_at=datetime()+duration({seconds:120})
-         RETURN l.email AS email")
+         RETURN l.email AS email, coalesce(l.target_school_preference,'') AS school")
         .param("tenant",tenant).param("id",id).param("nonce",nonce).param("max",MAX_ATTEMPTS)
         .param("activated_at",guard.activated_at.clone()).param("all_recipients",guard.all_recipients()).param("recipients",guard.recipient_list())).await?;
-    Ok(rows
-        .next()
-        .await?
-        .map(|row| row.get::<String>("email").unwrap_or_default()))
+    Ok(rows.next().await?.map(|row| {
+        (
+            row.get::<String>("email").unwrap_or_default(),
+            row.get::<String>("school").unwrap_or_default(),
+        )
+    }))
 }
 
 async fn complete(
@@ -99,19 +101,36 @@ async fn deliver_batch(
     client: &reqwest::Client,
 ) -> Result<(), neo4rs::Error> {
     for tenant in &crate::utils::tenancy::worker_tenants(graph).await {
+        // Registry unavailable: leave this tenant's invoices queued for the next round.
+        let Ok(brand) = crate::utils::branded_email::Brand::of(tenant).await else {
+            continue;
+        };
         let ids = pending_ids(graph, tenant, guard).await?;
         for id in ids {
             let nonce = uuid::Uuid::new_v4().to_string();
-            let Some(email) = claim(graph, tenant, guard, &id, &nonce).await? else {
+            let Some((email, school)) = claim(graph, tenant, guard, &id, &nonce).await? else {
                 continue;
             };
             let payment = payment_repository::find_by_id_for_tenant(graph, &id, tenant).await?;
             let sent = if let Some(payment) = payment.filter(|_| !email.trim().is_empty()) {
                 let (subject, body) = invoice_content(&payment, &state.frontend_url);
-                let html = crate::utils::branded_email::branded_html(&body, &state.frontend_url);
-                state.notification_post(client, "/api/email/v1/send")
-                    .json(&serde_json::json!({"tenantId":tenant,"idempotencyKey":format!("invoice:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html}))
-                    .send().await.map(|r|r.status().is_success()).unwrap_or(false)
+                let html =
+                    crate::utils::branded_email::branded_html(&brand, &body, &state.frontend_url);
+                let mut request = serde_json::json!({"tenantId":tenant,"idempotencyKey":format!("invoice:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html});
+                // ADR 0029 T7: the lead's school, when the registry lists it under this tenant.
+                if let Ok(Some(school)) = crate::utils::tenancy::current()
+                    .school(tenant, &school)
+                    .await
+                {
+                    request["schoolId"] = school.id.into();
+                }
+                state
+                    .notification_post(client, "/api/email/v1/send")
+                    .json(&request)
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false)
             } else {
                 false
             };

@@ -105,8 +105,8 @@ async fn ledger_moves_the_balance_once_and_never_below_zero() {
         Err(Error::Denied)
     ));
     // The Shop can ask whether a key ever moved money.
-    assert_eq!(recorded(&g, &k_buy).await.unwrap(), Some(-23_000));
-    assert_eq!(recorded(&g, &k_big).await.unwrap(), None);
+    assert_eq!(recorded(&g, "t", &k_buy).await.unwrap(), Some(-23_000));
+    assert_eq!(recorded(&g, "t", &k_big).await.unwrap(), None);
     let (balance, entries) = wallet(&g, &e).await.unwrap();
     assert_eq!(balance, 32_000);
     assert_eq!(

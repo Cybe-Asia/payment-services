@@ -7,7 +7,6 @@ pub struct Config {
     pub neo4j_user: String,
     pub neo4j_password: String,
     pub jwt_secret: String,
-    pub tenant_id: String,
     pub xendit_api_url: String,
     pub xendit_api_key: String,
     pub xendit_webhook_token: String,
@@ -63,7 +62,6 @@ pub fn load() -> Config {
     if jwt_secret.len() < 32 {
         tracing::warn!("JWT_SECRET is shorter than 32 bytes; rotate it to a longer secret");
     }
-    let tenant_id = tenant_id();
     let xendit_api_url =
         env::var("XENDIT_API_URL").unwrap_or_else(|_| "https://api.xendit.co".to_string());
     let xendit_api_key = env::var("XENDIT_API_KEY").expect("XENDIT_API_KEY must be set");
@@ -144,7 +142,6 @@ pub fn load() -> Config {
         neo4j_user,
         neo4j_password,
         jwt_secret,
-        tenant_id,
         xendit_api_url,
         xendit_api_key,
         xendit_webhook_token,
@@ -185,11 +182,6 @@ pub fn load() -> Config {
         notification_activated_at: env::var("NOTIFICATION_ACTIVATED_AT").ok(),
         notification_recipient_allowlist: env::var("NOTIFICATION_RECIPIENT_ALLOWLIST").ok(),
     }
-}
-
-/// The tenant this Payment deployment serves.
-pub fn tenant_id() -> String {
-    env::var("TENANT_ID").unwrap_or_else(|_| "TENANT-001".to_string())
 }
 
 // shortcut: the auth helpers below read per call because they have no AppState and

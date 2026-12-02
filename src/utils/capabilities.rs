@@ -193,11 +193,6 @@ pub fn enabled() -> bool {
     origin().is_some()
 }
 
-/// The tenant this Payment deployment serves (same setting as `Config::tenant_id`).
-pub fn tenant() -> String {
-    crate::config::config::tenant_id()
-}
-
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {

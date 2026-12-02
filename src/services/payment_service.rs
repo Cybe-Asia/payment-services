@@ -1584,7 +1584,7 @@ async fn cascade_students_on_enrolment_paid(graph: &Graph, lead_id: &str) {
          MERGE (e:EnrolledStudent {applicant_student_id: s.studentId}) \
          ON CREATE SET e.student_id = 'STU-' + uid, \
                        e.student_number = coalesce(replace(o.target_school_id, 'SCH-', ''), 'DS') + yyyy + '-' + toUpper(substring(uid, 0, 4)), \
-                       e.tenant_id = 'TENANT-001', \
+                       e.tenant_id = o.tenant_id, \
                        e.school_id = coalesce(o.target_school_id, ''), \
                        e.year_group = coalesce(o.target_year_group, ''), \
                        e.status = 'active', \
@@ -1650,7 +1650,8 @@ async fn payable_student_count(
     let cypher = if payment_type == "enrolment_fee" {
         format!("{ENROLMENT_READY_STUDENTS} RETURN count(DISTINCT s) AS n")
     } else {
-        "MATCH (:Lead {lead_id:$lead_id})-[:HAS_STUDENT]->(s:Student) RETURN count(s) AS n".to_string()
+        "MATCH (:Lead {lead_id:$lead_id})-[:HAS_STUDENT]->(s:Student) RETURN count(s) AS n"
+            .to_string()
     };
     let q = Query::new(cypher).param("lead_id", lead_id.to_string());
     let mut result = graph

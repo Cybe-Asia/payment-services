@@ -26,6 +26,7 @@ use crate::services::payment_service::{self, PaymentContext, ReviewManualPayment
 use crate::utils::auth;
 use crate::utils::error::ServiceError;
 use crate::utils::response::{fail, ok, SERVER_ERROR_MESSAGE};
+use crate::utils::tenancy;
 use crate::AppState;
 
 #[derive(Serialize, ToSchema)]
@@ -91,11 +92,11 @@ pub async fn create_doku_checkout_handler(
     match payment_service::create_doku_checkout(
         &graph,
         &state.doku,
-        &state.tenant_id,
+        &parent.tenant,
         &payload.offer_id,
         &parent.lead_ids,
         payload.attempt,
-        &state.payment_settings_seed,
+        &state.payment_settings_seed.for_tenant(&parent.tenant),
     )
     .await
     .map_err(ServiceError::into_public)
@@ -133,10 +134,10 @@ pub async fn get_offer_payment_methods_handler(
     };
     match payment_service::offer_payment_settings(
         &graph,
-        &state.tenant_id,
+        &parent.tenant,
         &offer_id,
         &parent.lead_ids,
-        &state.payment_settings_seed,
+        &state.payment_settings_seed.for_tenant(&parent.tenant),
     )
     .await
     .map_err(ServiceError::into_public)
@@ -161,10 +162,10 @@ pub async fn get_offer_manual_payment_methods_handler(
     };
     match payment_service::offer_manual_payment_settings(
         &graph,
-        &state.tenant_id,
+        &parent.tenant,
         &offer_id,
         &parent.lead_ids,
-        &state.payment_settings_seed,
+        &state.payment_settings_seed.for_tenant(&parent.tenant),
     )
     .await
     .map_err(ServiceError::into_public)
@@ -198,12 +199,12 @@ pub async fn create_offer_manual_payment_handler(
     };
     match payment_service::create_offer_manual_payment(
         &graph,
-        &state.tenant_id,
+        &parent.tenant,
         &offer_id,
         &parent.lead_ids,
         payload.manual_bank_account_id.as_deref(),
         state.default_due_hours,
-        &state.payment_settings_seed,
+        &state.payment_settings_seed.for_tenant(&parent.tenant),
     )
     .await
     .map_err(ServiceError::into_public)
@@ -311,19 +312,13 @@ pub async fn reconcile_doku_payment_handler(
     let Some(graph) = state.graph.clone() else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     };
-    if let Err((status, message)) =
-        auth::require_finance(&graph, &headers, &state.jwt_secret, true).await
-    {
-        return fail(status, &message);
-    }
-    match payment_service::reconcile_doku_payment(
-        &graph,
-        &state.doku,
-        &state.tenant_id,
-        &payment_id,
-    )
-    .await
-    .map_err(ServiceError::into_public)
+    let admin = match auth::require_finance(&graph, &headers, &state.jwt_secret, true).await {
+        Ok(admin) => admin,
+        Err((status, message)) => return fail(status, &message),
+    };
+    match payment_service::reconcile_doku_payment(&graph, &state.doku, &admin.tenant, &payment_id)
+        .await
+        .map_err(ServiceError::into_public)
     {
         Ok(payment) => ok(payment),
         Err(message) if message.contains("not found") => fail(StatusCode::NOT_FOUND, &message),
@@ -356,7 +351,7 @@ pub async fn create_invoice_handler(
         Ok(parent) => parent,
         Err((status, message)) => return fail(status, &message),
     };
-    match auth::owns_admission(&graph, &parent, &payload.admission_id, &state.tenant_id).await {
+    match auth::owns_admission(&graph, &parent, &payload.admission_id, &parent.tenant).await {
         Ok(true) => {}
         Ok(false) => return fail(StatusCode::NOT_FOUND, "Admission not found"),
         Err(_) => {
@@ -369,9 +364,9 @@ pub async fn create_invoice_handler(
     let ctx = PaymentContext {
         graph,
         xendit: &state.xendit,
-        tenant_id: &state.tenant_id,
+        tenant_id: &parent.tenant,
         default_due_hours: state.default_due_hours,
-        settings_seed: state.payment_settings_seed.clone(),
+        settings_seed: state.payment_settings_seed.for_tenant(&parent.tenant),
     };
     match payment_service::create_invoice(ctx, &payload.admission_id, &payload.payment_type)
         .await
@@ -428,7 +423,7 @@ pub async fn create_manual_payment_handler(
         Ok(auth) => auth,
         Err((status, msg)) => return fail(status, &msg),
     };
-    match auth::owns_admission(&graph, &parent, &payload.admission_id, &state.tenant_id).await {
+    match auth::owns_admission(&graph, &parent, &payload.admission_id, &parent.tenant).await {
         Ok(true) => {}
         Ok(false) => return fail(StatusCode::NOT_FOUND, "Admission not found"),
         Err(_) => {
@@ -442,9 +437,9 @@ pub async fn create_manual_payment_handler(
     let ctx = PaymentContext {
         graph: graph.clone(),
         xendit: &state.xendit,
-        tenant_id: &state.tenant_id,
+        tenant_id: &parent.tenant,
         default_due_hours: state.default_due_hours,
-        settings_seed: state.payment_settings_seed.clone(),
+        settings_seed: state.payment_settings_seed.for_tenant(&parent.tenant),
     };
 
     match payment_service::create_manual_payment(
@@ -522,7 +517,7 @@ pub async fn upload_manual_proof_handler(
             "Payment does not belong to the current session",
         );
     }
-    if payment.tenant_id != state.tenant_id {
+    if payment.tenant_id != parent.tenant {
         return fail(StatusCode::NOT_FOUND, "Payment not found");
     }
 
@@ -536,7 +531,7 @@ pub async fn upload_manual_proof_handler(
         payment,
         multipart,
         uploaded_by,
-        state.tenant_id,
+        parent.tenant.clone(),
     )
     .await
 }
@@ -772,7 +767,12 @@ pub async fn admin_payable_offers_handler(
         }
         Err((status, msg)) => return fail(status, &msg),
     }
-    match payment_service::list_payable_offers(&graph, &state.tenant_id, &lead_id).await {
+    match auth::lead_in_tenant(&graph, &lead_id, &staff.tenant).await {
+        Ok(true) => {}
+        Ok(false) => return fail(StatusCode::NOT_FOUND, "Lead not found"),
+        Err((status, msg)) => return fail(status, &msg),
+    }
+    match payment_service::list_payable_offers(&graph, &staff.tenant, &lead_id).await {
         Ok(offers) => ok(offers),
         Err(e) => {
             error!("admin_payable_offers failed: {e}");
@@ -804,7 +804,7 @@ pub async fn admin_assist_offer_manual_payment_handler(
     let lead_id = match crate::repositories::payment_repository::find_offer_lead_id(
         &graph,
         &offer_id,
-        &state.tenant_id,
+        &staff.tenant,
     )
     .await
     {
@@ -824,12 +824,12 @@ pub async fn admin_assist_offer_manual_payment_handler(
     }
     match payment_service::create_offer_manual_payment(
         &graph,
-        &state.tenant_id,
+        &staff.tenant,
         &offer_id,
         std::slice::from_ref(&lead_id),
         payload.manual_bank_account_id.as_deref(),
         state.default_due_hours,
-        &state.payment_settings_seed,
+        &state.payment_settings_seed.for_tenant(&staff.tenant),
     )
     .await
     .map_err(ServiceError::into_public)
@@ -883,9 +883,9 @@ pub async fn admin_assist_manual_payment_handler(
     let ctx = PaymentContext {
         graph: graph.clone(),
         xendit: &state.xendit,
-        tenant_id: &state.tenant_id,
+        tenant_id: &staff.tenant,
         default_due_hours: state.default_due_hours,
-        settings_seed: state.payment_settings_seed.clone(),
+        settings_seed: state.payment_settings_seed.for_tenant(&staff.tenant),
     };
     match payment_service::create_manual_payment(
         ctx,
@@ -960,7 +960,7 @@ pub async fn admin_assist_proof_handler(
         Ok(None) => return fail(StatusCode::NOT_FOUND, "Payment not found"),
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
-    if payment.tenant_id != state.tenant_id {
+    if payment.tenant_id != staff.tenant {
         return fail(StatusCode::NOT_FOUND, "Payment not found");
     }
     let lead_id = payment.lead_id.clone().unwrap_or_default();
@@ -981,7 +981,7 @@ pub async fn admin_assist_proof_handler(
         payment,
         multipart,
         staff.email.clone(),
-        state.tenant_id.clone(),
+        staff.tenant.clone(),
     )
     .await;
     if response.0 == StatusCode::OK {
@@ -1066,7 +1066,7 @@ pub async fn preview_invoice_handler(
         Ok(parent) => parent,
         Err((status, message)) => return fail(status, &message),
     };
-    match auth::owns_admission(&graph, &parent, &q.admission_id, &state.tenant_id).await {
+    match auth::owns_admission(&graph, &parent, &q.admission_id, &parent.tenant).await {
         Ok(true) => {}
         Ok(false) => return fail(StatusCode::NOT_FOUND, "Admission not found"),
         Err(_) => {
@@ -1076,14 +1076,9 @@ pub async fn preview_invoice_handler(
             )
         }
     }
-    match payment_service::preview_invoice(
-        &graph,
-        &state.tenant_id,
-        &q.admission_id,
-        &q.payment_type,
-    )
-    .await
-    .map_err(ServiceError::into_public)
+    match payment_service::preview_invoice(&graph, &parent.tenant, &q.admission_id, &q.payment_type)
+        .await
+        .map_err(ServiceError::into_public)
     {
         Ok(preview) => ok(preview),
         Err(e) => {
@@ -1115,7 +1110,7 @@ pub async fn get_payment_handler(
     let current = match crate::repositories::payment_repository::find_by_id_for_tenant(
         &graph,
         &payment_id,
-        &state.tenant_id,
+        &parent.tenant,
     )
     .await
     {
@@ -1166,7 +1161,7 @@ async fn download_payment_document(
     };
     let context = match crate::repositories::payment_repository::find_document_context(
         &graph,
-        &state.tenant_id,
+        &parent.tenant,
         &payment_id,
     )
     .await
@@ -1234,13 +1229,24 @@ async fn download_payment_document(
 
 pub async fn get_payment_settings_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(graph) = state.graph.clone() else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     };
-    match payment_service::get_payment_settings(&graph, &state.payment_settings_seed)
-        .await
-        .map_err(ServiceError::into_public)
+    let tenant = match tenancy::current().for_public(&headers).await {
+        Ok(tenant) => tenant,
+        Err(e) => {
+            let (status, msg): (StatusCode, String) = e.into();
+            return fail(status, &msg);
+        }
+    };
+    match payment_service::get_payment_settings(
+        &graph,
+        &state.payment_settings_seed.for_tenant(&tenant),
+    )
+    .await
+    .map_err(ServiceError::into_public)
     {
         Ok(mut settings) => {
             if !state.legacy_parent_payments_enabled {
@@ -1266,12 +1272,16 @@ pub async fn admin_get_payment_settings_handler(
     let Some(graph) = state.graph.clone() else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     };
-    if let Err((status, msg)) = auth::require_admin(&graph, &headers, &state.jwt_secret).await {
-        return fail(status, &msg);
-    }
-    match payment_service::get_payment_settings(&graph, &state.payment_settings_seed)
-        .await
-        .map_err(ServiceError::into_public)
+    let admin = match auth::require_admin(&graph, &headers, &state.jwt_secret).await {
+        Ok(admin) => admin,
+        Err((status, msg)) => return fail(status, &msg),
+    };
+    match payment_service::get_payment_settings(
+        &graph,
+        &state.payment_settings_seed.for_tenant(&admin.tenant),
+    )
+    .await
+    .map_err(ServiceError::into_public)
     {
         Ok(settings) => ok(settings),
         Err(e) => {
@@ -1295,7 +1305,7 @@ pub async fn admin_update_payment_settings_handler(
     };
     match payment_service::update_payment_settings(
         &graph,
-        &state.payment_settings_seed,
+        &state.payment_settings_seed.for_tenant(&admin.tenant),
         payload,
         &admin.email,
     )
@@ -1362,11 +1372,10 @@ pub async fn admin_payment_reviews_handler(
     };
     // View gate: finance roles (+ admissions managers) work this queue from
     // their role alone — no ADMIN_EMAILS entry needed.
-    if let Err((status, msg)) =
-        auth::require_finance(&graph, &headers, &state.jwt_secret, false).await
-    {
-        return fail(status, &msg);
-    }
+    let admin = match auth::require_finance(&graph, &headers, &state.jwt_secret, false).await {
+        Ok(admin) => admin,
+        Err((status, msg)) => return fail(status, &msg),
+    };
 
     let limit = q.limit.clamp(1, 200);
     let offset = q.offset.max(0);
@@ -1400,7 +1409,7 @@ pub async fn admin_payment_reviews_handler(
         sort: &q.sort,
         sort_dir: &q.dir,
     };
-    match payment_service::list_manual_review_rows(&graph, &state.tenant_id, filters, limit, offset)
+    match payment_service::list_manual_review_rows(&graph, &admin.tenant, filters, limit, offset)
         .await
         .map_err(ServiceError::into_public)
     {
@@ -1430,12 +1439,11 @@ pub async fn admin_payment_review_detail_handler(
     let Some(graph) = state.graph.clone() else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     };
-    if let Err((status, msg)) =
-        auth::require_finance(&graph, &headers, &state.jwt_secret, false).await
-    {
-        return fail(status, &msg);
-    }
-    match payment_service::get_manual_review_detail(&graph, &state.tenant_id, &payment_id)
+    let admin = match auth::require_finance(&graph, &headers, &state.jwt_secret, false).await {
+        Ok(admin) => admin,
+        Err((status, msg)) => return fail(status, &msg),
+    };
+    match payment_service::get_manual_review_detail(&graph, &admin.tenant, &payment_id)
         .await
         .map_err(ServiceError::into_public)
     {
@@ -1471,7 +1479,7 @@ pub async fn admin_review_manual_payment_handler(
     };
     match payment_service::review_manual_payment(
         &graph,
-        &state.tenant_id,
+        &admin.tenant,
         &payment_id,
         payload,
         &admin.email,
@@ -1532,10 +1540,17 @@ pub async fn download_payment_proof_handler(
         .into_response();
     };
 
+    // Finance staff see every proof of their tenant; a parent only its own leads'.
+    let (tenant, parent) =
+        match auth::require_finance(&graph, &headers, &state.jwt_secret, false).await {
+            Ok(finance) => (finance.tenant, None),
+            Err(_) => match auth::require_parent_auth(&graph, &headers, &state.jwt_secret).await {
+                Ok(parent) => (parent.tenant.clone(), Some(parent)),
+                Err((status, msg)) => return fail(status, &msg).into_response(),
+            },
+        };
     let proof = match crate::repositories::payment_repository::find_payment_proof_object(
-        &graph,
-        &proof_id,
-        &state.tenant_id,
+        &graph, &proof_id, &tenant,
     )
     .await
     {
@@ -1549,15 +1564,7 @@ pub async fn download_payment_proof_handler(
             .into_response()
         }
     };
-
-    let is_finance_viewer = auth::require_finance(&graph, &headers, &state.jwt_secret, false)
-        .await
-        .is_ok();
-    if !is_finance_viewer {
-        let parent = match auth::require_parent_auth(&graph, &headers, &state.jwt_secret).await {
-            Ok(parent) => parent,
-            Err((status, msg)) => return fail(status, &msg).into_response(),
-        };
+    if let Some(parent) = parent {
         if !auth::owns_lead(&parent, proof.3.as_deref()) {
             return fail(
                 StatusCode::FORBIDDEN,
@@ -2104,3 +2111,7 @@ fn school_label(school: &str) -> String {
 #[cfg(test)]
 #[path = "payment_parent_acceptance_tests.rs"]
 mod parent_acceptance;
+
+#[cfg(test)]
+#[path = "tenant_isolation_tests.rs"]
+mod tenant_isolation;

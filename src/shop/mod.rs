@@ -160,16 +160,17 @@ pub async fn post(graph: &Graph, m: &Movement<'_>) -> Result<Posting> {
 
 /// The signed amount a key moved, or `None` when no movement was ever recorded under it. Lets the
 /// Shop tell a debit that happened from one that never reached the ledger, without moving money.
-pub async fn recorded(graph: &Graph, key: &str) -> Result<Option<i64>> {
+pub async fn recorded(graph: &Graph, tenant: &str, key: &str) -> Result<Option<i64>> {
     if !identifier(key) {
         return Err(Error::Denied);
     }
     let mut rows = graph
         .execute(
             query(
-                "MATCH (e:ShopLedgerEntry {key:$key}) RETURN toString(e.amount) AS amount LIMIT 1",
+                "MATCH (e:ShopLedgerEntry {key:$key,tenant_id:$tenant}) RETURN toString(e.amount) AS amount LIMIT 1",
             )
-            .param("key", key.to_string()),
+            .param("key", key.to_string())
+            .param("tenant", tenant.to_string()),
         )
         .await
         .map_err(unavailable)?;
@@ -239,8 +240,38 @@ type Failure = (StatusCode, Json<Value>);
 fn coded(status: StatusCode, code: &str) -> Failure {
     (status, Json(json!({"error":{"code":code}})))
 }
-/// The caller must present `SHOP_INTERNAL_TOKEN`. Not configured: the routes answer 503.
-fn authorised(s: &AppState, h: &HeaderMap) -> std::result::Result<(), Failure> {
+/// The caller must present `SHOP_INTERNAL_TOKEN` and name its tenant in
+/// `X-Tenant-Id` (ADR 0029). Returns that tenant.
+async fn authorised(s: &AppState, h: &HeaderMap) -> std::result::Result<String, Failure> {
+    token(s, h)?;
+    crate::utils::tenancy::current()
+        .for_service(h)
+        .await
+        .map_err(|e| match e {
+            crate::utils::tenancy::TenantError::Unavailable => {
+                coded(StatusCode::SERVICE_UNAVAILABLE, "SHOP_LEDGER_UNAVAILABLE")
+            }
+            _ => coded(StatusCode::FORBIDDEN, "TENANT_NOT_ALLOWED"),
+        })
+}
+/// Whether the enrolled student belongs to `tenant`; a student of another
+/// tenant answers like a missing one.
+async fn enrolled_in(g: &Graph, tenant: &str, enrolled: &str) -> std::result::Result<(), Failure> {
+    let mut rows = g
+        .execute(
+            query("MATCH (e:EnrolledStudent {student_id:$enrolled}) WHERE coalesce(e.tenant_id,$legacy)=$tenant RETURN count(e) AS n")
+                .param("enrolled", enrolled.to_string())
+                .param("tenant", tenant.to_string())
+                .param("legacy", crate::utils::tenancy::LEGACY_TENANT_ID),
+        )
+        .await
+        .map_err(|e| failed(unavailable(e)))?;
+    match rows.next().await.map_err(|e| failed(unavailable(e)))? {
+        Some(row) if row.get::<i64>("n").unwrap_or(0) == 1 => Ok(()),
+        _ => Err(coded(StatusCode::NOT_FOUND, "STUDENT_NOT_FOUND")),
+    }
+}
+fn token(s: &AppState, h: &HeaderMap) -> std::result::Result<(), Failure> {
     let expected = s
         .shop_internal_token
         .as_deref()
@@ -288,7 +319,11 @@ async fn movement(
     h: HeaderMap,
     Json(b): Json<MovementInput>,
 ) -> std::result::Result<Json<Value>, Failure> {
-    authorised(&s, &h)?;
+    let tenant = authorised(&s, &h).await?;
+    if b.tenant_id != tenant {
+        return Err(coded(StatusCode::FORBIDDEN, "TENANT_NOT_ALLOWED"));
+    }
+    enrolled_in(graph(&s)?, &tenant, &b.enrolled_student_id).await?;
     let kind = match b.kind.as_str() {
         "purchase" => Kind::Purchase,
         "refund" => Kind::Refund,
@@ -323,10 +358,11 @@ async fn balance(
     h: HeaderMap,
     Path(enrolled): Path<String>,
 ) -> std::result::Result<Json<Value>, Failure> {
-    authorised(&s, &h)?;
+    let tenant = authorised(&s, &h).await?;
     if !identifier(&enrolled) {
         return Err(coded(StatusCode::BAD_REQUEST, "INVALID_INPUT"));
     }
+    enrolled_in(graph(&s)?, &tenant, &enrolled).await?;
     let (balance, _) = wallet(graph(&s)?, &enrolled).await.map_err(failed)?;
     Ok(Json(json!({"data":{"balance":balance}})))
 }
@@ -336,8 +372,8 @@ async fn movement_by_key(
     h: HeaderMap,
     Path(key): Path<String>,
 ) -> std::result::Result<Json<Value>, Failure> {
-    authorised(&s, &h)?;
-    let amount = recorded(graph(&s)?, &key).await.map_err(failed)?;
+    let tenant = authorised(&s, &h).await?;
+    let amount = recorded(graph(&s)?, &tenant, &key).await.map_err(failed)?;
     Ok(Json(
         json!({"data":{"recorded":amount.is_some(),"amount":amount}}),
     ))

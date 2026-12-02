@@ -422,7 +422,7 @@ pub async fn list_parent(graph: &Graph, a: &auth::Parent) -> Result<Vec<Invoice>
 }
 pub(super) async fn staff_authority(graph: &Graph, a: &auth::Staff) -> Result<()> {
     valid_time(a.expires)?;
-    let mut principal=graph.execute(staff_query(query(&format!("{} AND (('owner' IN coalesce(actor.roles,[]) AND size(coalesce(actor.schoolIds,[]))=0 AND size(coalesce(actor.tenantIds,[]))=0) OR (size(coalesce(actor.schoolIds,[]))>0 AND size(coalesce(actor.tenantIds,[]))>0)) RETURN actor.id AS id",auth::STAFF)),a,true)).await.map_err(unavailable)?;
+    let mut principal=graph.execute(staff_query(query(&format!("{} AND (('owner' IN coalesce(actor.roles,[]) AND size(coalesce(actor.schoolIds,[]))=0) OR (size(coalesce(actor.schoolIds,[]))>0 AND size(coalesce(actor.tenantIds,[]))>0)) RETURN actor.id AS id",auth::STAFF)),a,true)).await.map_err(unavailable)?;
     if principal.next().await.map_err(unavailable)?.is_none() {
         return Err(Error::Denied);
     }

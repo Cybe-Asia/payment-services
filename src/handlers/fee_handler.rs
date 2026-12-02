@@ -10,8 +10,8 @@ use uuid::Uuid;
 use crate::dto::update_fee_request::UpdateFeeRequest;
 use crate::repositories::school_repository::SchoolLookupError;
 use crate::repositories::{fee_structure_repository, school_repository};
-use crate::utils::auth;
 use crate::utils::response::{fail, ok};
+use crate::utils::{auth, tenancy};
 use crate::AppState;
 
 #[derive(Deserialize)]
@@ -28,16 +28,22 @@ fn default_app_fee() -> String {
 /// a given school + payment_type (default: application_fee).
 pub async fn get_fee_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(school_code): Path<String>,
     Query(q): Query<FeeQuery>,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let Some(graph) = state.graph.clone() else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     };
+    let tenant = match tenancy::current().for_public(&headers).await {
+        Ok(tenant) => tenant,
+        Err(e) => {
+            let (status, msg): (StatusCode, String) = e.into();
+            return fail(status, &msg);
+        }
+    };
     let school_id =
-        match school_repository::find_school_id_by_code(&graph, &state.tenant_id, &school_code)
-            .await
-        {
+        match school_repository::find_school_id_by_code(&graph, &tenant, &school_code).await {
             Ok(Some(id)) => id,
             Ok(None) => return fail(StatusCode::NOT_FOUND, "School not found"),
             Err(e @ SchoolLookupError::Ambiguous { .. }) => {
@@ -49,13 +55,7 @@ pub async fn get_fee_handler(
                 return fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
             }
         };
-    match fee_structure_repository::find_active(
-        &graph,
-        &state.tenant_id,
-        &school_id,
-        &q.payment_type,
-    )
-    .await
+    match fee_structure_repository::find_active(&graph, &tenant, &school_id, &q.payment_type).await
     {
         Ok(Some(fs)) => ok(fs),
         Ok(None) => fail(
@@ -85,7 +85,7 @@ pub async fn update_fee_handler(
     };
     let school_id = match school_repository::find_school_id_by_code(
         &graph,
-        &state.tenant_id,
+        &admin.tenant,
         &payload.school_code,
     )
     .await
@@ -109,7 +109,7 @@ pub async fn update_fee_handler(
     );
     match fee_structure_repository::supersede_amount(
         &graph,
-        &state.tenant_id,
+        &admin.tenant,
         &school_id,
         &payload.payment_type,
         payload.amount,

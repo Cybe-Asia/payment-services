@@ -98,24 +98,25 @@ async fn deliver_batch(
     guard: &ActivationGuard,
     client: &reqwest::Client,
 ) -> Result<(), neo4rs::Error> {
-    let ids = pending_ids(graph, &state.tenant_id, guard).await?;
-    for id in ids {
-        let nonce = uuid::Uuid::new_v4().to_string();
-        let Some(email) = claim(graph, &state.tenant_id, guard, &id, &nonce).await? else {
-            continue;
-        };
-        let payment =
-            payment_repository::find_by_id_for_tenant(graph, &id, &state.tenant_id).await?;
-        let sent = if let Some(payment) = payment.filter(|_| !email.trim().is_empty()) {
-            let (subject, body) = invoice_content(&payment, &state.frontend_url);
-            let html = crate::utils::branded_email::branded_html(&body, &state.frontend_url);
-            state.notification_post(client, "/api/email/v1/send")
-                .json(&serde_json::json!({"idempotencyKey":format!("invoice:{}:{}:email",state.tenant_id,id),"email":email,"subject":subject,"body":body,"html":html}))
-                .send().await.map(|r|r.status().is_success()).unwrap_or(false)
-        } else {
-            false
-        };
-        complete(graph, &state.tenant_id, &id, &nonce, sent).await?;
+    for tenant in &crate::utils::tenancy::worker_tenants(graph).await {
+        let ids = pending_ids(graph, tenant, guard).await?;
+        for id in ids {
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let Some(email) = claim(graph, tenant, guard, &id, &nonce).await? else {
+                continue;
+            };
+            let payment = payment_repository::find_by_id_for_tenant(graph, &id, tenant).await?;
+            let sent = if let Some(payment) = payment.filter(|_| !email.trim().is_empty()) {
+                let (subject, body) = invoice_content(&payment, &state.frontend_url);
+                let html = crate::utils::branded_email::branded_html(&body, &state.frontend_url);
+                state.notification_post(client, "/api/email/v1/send")
+                    .json(&serde_json::json!({"idempotencyKey":format!("invoice:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html}))
+                    .send().await.map(|r|r.status().is_success()).unwrap_or(false)
+            } else {
+                false
+            };
+            complete(graph, tenant, &id, &nonce, sent).await?;
+        }
     }
     Ok(())
 }
@@ -201,15 +202,30 @@ mod tests {
         complete(&graph, &id, &invoice_id, "offer-invoice", true)
             .await
             .unwrap();
-        assert!(claim(&graph, "other", &guard, &id, "x").await.unwrap().is_none());
-        assert!(claim(&graph, &id, &guard, &id, "first").await.unwrap().is_some());
-        assert!(claim(&graph, &id, &guard, &id, "second").await.unwrap().is_none());
+        assert!(claim(&graph, "other", &guard, &id, "x")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(claim(&graph, &id, &guard, &id, "first")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(claim(&graph, &id, &guard, &id, "second")
+            .await
+            .unwrap()
+            .is_none());
         complete(&graph, &id, &id, "wrong", true).await.unwrap();
         complete(&graph, &id, &id, "first", false).await.unwrap();
         graph.run(query("MATCH (p:Payment {payment_id:$id}) SET p.invoice_email_next_at=datetime()-duration({seconds:1})").param("id",id.clone())).await.unwrap();
-        assert!(claim(&graph, &id, &guard, &id, "retry").await.unwrap().is_some());
+        assert!(claim(&graph, &id, &guard, &id, "retry")
+            .await
+            .unwrap()
+            .is_some());
         complete(&graph, &id, &id, "retry", true).await.unwrap();
-        assert!(claim(&graph, &id, &guard, &id, "again").await.unwrap().is_none());
+        assert!(claim(&graph, &id, &guard, &id, "again")
+            .await
+            .unwrap()
+            .is_none());
         graph
             .run(query("MATCH (n) WHERE n.tenant_id=$id DETACH DELETE n").param("id", id))
             .await
@@ -237,13 +253,24 @@ mod tests {
         assert_eq!(selected, vec![format!("{tenant}-new")]);
         for skipped in ["old", "other", "orphan"] {
             let id = format!("{tenant}-{skipped}");
-            assert!(claim(&graph, &tenant, &guard, &id, skipped).await.unwrap().is_none());
+            assert!(claim(&graph, &tenant, &guard, &id, skipped)
+                .await
+                .unwrap()
+                .is_none());
         }
-        assert!(claim(&graph, &tenant, &guard, &format!("{tenant}-new"), "new").await.unwrap().is_some());
+        assert!(
+            claim(&graph, &tenant, &guard, &format!("{tenant}-new"), "new")
+                .await
+                .unwrap()
+                .is_some()
+        );
         let mut rows = graph.execute(query("MATCH (p:Payment {tenant_id:$t}) WHERE p.payment_id <> $t+'-new' RETURN collect(DISTINCT p.invoice_email_status) AS s, max(coalesce(p.invoice_email_attempts,0)) AS a")
             .param("t", tenant.clone())).await.unwrap();
         let row = rows.next().await.unwrap().unwrap();
-        assert_eq!(row.get::<Vec<String>>("s").unwrap(), vec!["queued".to_string()]);
+        assert_eq!(
+            row.get::<Vec<String>>("s").unwrap(),
+            vec!["queued".to_string()]
+        );
         assert_eq!(row.get::<i64>("a").unwrap(), 0);
         graph
             .run(query("MATCH (n) WHERE n.tenant_id=$t DETACH DELETE n").param("t", tenant))

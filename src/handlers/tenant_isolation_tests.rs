@@ -1,0 +1,242 @@
+//! ADR 0029 Decision 11 (T8): a caller of tenant A gets 403/404 on every
+//! tenant-B id it can name, in reads and writes. Opt-in real HTTP + Neo4j; it
+//! creates only UUID-scoped synthetic records. Tenant A is `TENANT-001` (where
+//! unscoped legacy staff live); tenant B is a fresh id from the test registry.
+use crate::AppState;
+use neo4rs::{query, Graph};
+use serde_json::json;
+use std::sync::Arc;
+
+#[tokio::test]
+#[ignore = "requires disposable ADMISSIONS_TEST_NEO4J_URI"]
+async fn tenant_a_callers_cannot_name_tenant_b_records() {
+    let env = |k: &str| std::env::var(k).unwrap();
+    let graph = Arc::new(
+        Graph::new(
+            env("ADMISSIONS_TEST_NEO4J_URI").as_str(),
+            env("ADMISSIONS_TEST_NEO4J_USER").as_str(),
+            env("ADMISSIONS_TEST_NEO4J_PASSWORD").as_str(),
+        )
+        .await
+        .unwrap(),
+    );
+    let k = uuid::Uuid::new_v4().simple().to_string();
+    let a = crate::utils::tenancy::LEGACY_TENANT_ID;
+    let b = format!("tenant-b-{k}");
+    let id = |p: &str| format!("{p}-{k}");
+    graph.run(query("
+        CREATE (pa:User {id:$parent_a,email:'parent-a@example.test',qa_key:$k})-[:HAS_APPLICATION]->(:Lead {lead_id:$lead_a,tenant_id:$a,email:'parent-a@example.test',qa_key:$k})
+        CREATE (sa:User {id:$staff_a,email:'owner-a@example.test',qa_key:$k})-[:STAFF_MEMBER]->(:StaffMember {id:$staff_a,membershipStatus:'ACTIVE',roles:['owner'],tenantIds:[],schoolIds:[],teamIds:[],qa_key:$k})
+        CREATE (lb:Lead {lead_id:$lead_b,tenant_id:$b,email:'parent-b@example.test',target_school_preference:$school_b,qa_key:$k})-[:HAS_STUDENT]->(st:Student {studentId:$student_b,qa_key:$k})
+        CREATE (st)-[:HAS_OFFER]->(:Offer {offer_id:$offer_b,tenant_id:$b,status:'accepted',target_school_id:$school_b,qa_key:$k})
+        CREATE (lb)-[:MADE_PAYMENT]->(:Payment {payment_id:$pay_b,tenant_id:$b,lead_id:$lead_b,payment_type:'application_fee',payment_method:'manual_transfer',status:'pending_review',amount:100,currency:'IDR',created_at:datetime(),qa_key:$k})
+        CREATE (:School {school_id:$school_b,school_code:$code_b,tenant_id:$b,qa_key:$k})
+        CREATE (st)-[:ENROLLED_AS]->(:EnrolledStudent {student_id:$enrolled_b,tenant_id:$b,school_id:$school_b,qa_key:$k})
+        CREATE (:ShopLedgerEntry {id:$entry_b,key:$entry_b,tenant_id:$b,enrolled_student_id:$enrolled_b,kind:'purchase',amount:-1,qa_key:$k})")
+        .param("k", k.clone()).param("a", a).param("b", b.clone())
+        .param("parent_a", id("parent-a")).param("staff_a", id("staff-a")).param("lead_a", id("LEAD-a"))
+        .param("lead_b", id("LEAD-b")).param("student_b", id("STU-b")).param("offer_b", id("OFR-b"))
+        .param("pay_b", id("PAY-b")).param("school_b", id("SCH-B").to_uppercase()).param("code_b", id("CB").to_uppercase())
+        .param("enrolled_b", id("se-b")).param("entry_b", id("shop-b"))).await.unwrap();
+
+    let secret = uuid::Uuid::new_v4().to_string();
+    let token = |sub: &str| {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &json!({"sub":sub,"exp":chrono::Utc::now().timestamp()+600}),
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    };
+    let (parent, staff) = (token(&id("parent-a")), token(&id("staff-a")));
+    let state = AppState {
+        graph: Some(graph.clone()),
+        xendit: crate::clients::xendit::XenditClient::new("http://127.0.0.1:1", "", "", ""),
+        doku: crate::clients::doku::DokuClient::new("http://127.0.0.1:1", "", None, "", "", vec![]),
+        doku_client_id: String::new(),
+        doku_secret_key: None,
+        legacy_parent_payments_enabled: true,
+        http_client: reqwest::Client::new(),
+        xendit_webhook_token: String::new(),
+        default_currency: "IDR".into(),
+        default_due_hours: 24,
+        jwt_secret: secret.clone(),
+        notification_service_url: "http://127.0.0.1:1".into(),
+        notification_internal_token: None,
+        shop_internal_token: Some("shop-internal-token-for-isolation-test".into()),
+        frontend_url: "http://127.0.0.1".into(),
+        minio: None,
+        invoice_email_enabled: false,
+        school_billing_return_url: None,
+        payment_settings_seed:
+            crate::repositories::payment_settings_repository::PaymentSettingsSeed {
+                tenant_id: a.into(),
+                bank_name: String::new(),
+                bank_account_name: String::new(),
+                bank_account_number: String::new(),
+                instructions: String::new(),
+            },
+    };
+    let app = crate::routes::payment_routes::routes()
+        .merge(crate::shop::router())
+        .with_state(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1/payments", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let (pay_b, lead_b, offer_b) = (id("PAY-b"), id("LEAD-b"), id("OFR-b"));
+    let code_b = id("CB").to_uppercase();
+
+    // Positive control: tenant A's own staff and parent reach their tenant.
+    let own = http
+        .get(format!("{base}/admin/reviews"))
+        .bearer_auth(&staff)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(own.status(), 200, "staff A reads its own review queue");
+    let own = http
+        .get(format!("{base}/preview?admissionId={}", id("LEAD-a")))
+        .bearer_auth(&parent)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(own.status(), 403, "parent A is admitted to its own lead");
+
+    let refused = |label: &str, status: reqwest::StatusCode| {
+        assert!(
+            status == 403 || status == 404,
+            "{label}: tenant A caller got {status} on a tenant-B id"
+        );
+    };
+    // Parent of tenant A.
+    for (label, req) in [
+        ("payment read", http.get(format!("{base}/{pay_b}"))),
+        (
+            "invoice pdf",
+            http.get(format!("{base}/{pay_b}/invoice.pdf")),
+        ),
+        (
+            "receipt pdf",
+            http.get(format!("{base}/{pay_b}/receipt.pdf")),
+        ),
+        (
+            "preview",
+            http.get(format!("{base}/preview?admissionId={lead_b}")),
+        ),
+        (
+            "offer methods",
+            http.get(format!("{base}/offers/{offer_b}/methods")),
+        ),
+        (
+            "offer manual methods",
+            http.get(format!("{base}/offers/{offer_b}/manual/methods")),
+        ),
+        (
+            "offer manual payment",
+            http.post(format!("{base}/offers/{offer_b}/manual"))
+                .json(&json!({})),
+        ),
+        (
+            "manual payment",
+            http.post(format!("{base}/manual"))
+                .json(&json!({"admissionId":lead_b,"paymentType":"application_fee"})),
+        ),
+        (
+            "invoice",
+            http.post(format!("{base}/invoice"))
+                .json(&json!({"admissionId":lead_b,"paymentType":"application_fee"})),
+        ),
+    ] {
+        refused(
+            &format!("parent {label}"),
+            req.bearer_auth(&parent).send().await.unwrap().status(),
+        );
+    }
+    // Unscoped (legacy) Owner of tenant A.
+    for (label, req) in [
+        ("review detail", http.get(format!("{base}/admin/reviews/{pay_b}"))),
+        ("review", http.post(format!("{base}/admin/reviews/{pay_b}/review")).json(&json!({"decision":"approve"}))),
+        ("doku reconcile", http.post(format!("{base}/admin/payments/{pay_b}/reconcile/doku"))),
+        ("payable offers", http.get(format!("{base}/admin/leads/{lead_b}/payable-offers"))),
+        ("assisted manual", http.post(format!("{base}/admin/leads/{lead_b}/manual")).json(&json!({"paymentType":"application_fee"}))),
+        ("assisted offer", http.post(format!("{base}/admin/offers/{offer_b}/manual")).json(&json!({}))),
+        ("fee update", http.put(format!("{base}/fees")).json(&json!({"schoolCode":code_b,"paymentType":"application_fee","amount":1,"currency":"IDR"}))),
+    ] {
+        refused(&format!("staff {label}"), req.bearer_auth(&staff).send().await.unwrap().status());
+    }
+    // Staff A cannot enter tenant B through tenant B's host.
+    let host_b = format!("{b}.tenant.test");
+    refused(
+        "staff via tenant B host",
+        http.get(format!("{base}/admin/reviews"))
+            .bearer_auth(&staff)
+            .header("x-forwarded-host", &host_b)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+    );
+    // Public fee read on tenant A's host does not see tenant B's school.
+    refused(
+        "public fee",
+        http.get(format!("{base}/fees/{code_b}"))
+            .header("x-forwarded-host", "parent.a.test")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+    );
+    // Shop service acting for tenant A.
+    let shop = |r: reqwest::RequestBuilder| {
+        r.header("x-internal-token", "shop-internal-token-for-isolation-test")
+            .header("x-tenant-id", a)
+    };
+    refused(
+        "shop wallet",
+        shop(http.get(format!("{base}/internal/shop/wallets/{}", id("se-b"))))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+    );
+    let movement = |tenant: &str| json!({"key":id("shop-new"),"tenantId":tenant,"schoolId":id("SCH-B").to_uppercase(),"enrolledStudentId":id("se-b"),"kind":"purchase","amount":1,"refId":"order-1","actorId":"actor-1"});
+    for tenant in [b.as_str(), a] {
+        refused(
+            &format!("shop movement as {tenant}"),
+            shop(
+                http.post(format!("{base}/internal/shop/movements"))
+                    .json(&movement(tenant)),
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        );
+    }
+    let recorded: serde_json::Value =
+        shop(http.get(format!("{base}/internal/shop/movements/{}", id("shop-b"))))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+    assert_eq!(
+        recorded["data"]["recorded"], false,
+        "a tenant-B ledger key reads as never recorded"
+    );
+
+    // Nothing of tenant B changed.
+    let mut rows = graph
+        .execute(query("MATCH (p:Payment {payment_id:$p}) OPTIONAL MATCH (n {qa_key:$k}) WHERE n:Payment OR n:ShopLedgerEntry RETURN p.status AS status, count(n) AS n").param("p", pay_b.clone()).param("k", k.clone()))
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>("status").unwrap(), "pending_review");
+    assert_eq!(row.get::<i64>("n").unwrap(), 2);
+    graph
+        .run(query("MATCH (n {qa_key:$k}) DETACH DELETE n").param("k", k))
+        .await
+        .unwrap();
+}

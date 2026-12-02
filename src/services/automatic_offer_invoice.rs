@@ -31,31 +31,33 @@ pub fn start_worker(state: AppState, guard: ActivationGuard) {
     tokio::spawn(async move {
         loop {
             if let Some(graph) = state.graph.as_ref() {
-                for _ in 0..20 {
-                    let w = match claim(graph, &state.tenant_id, &guard).await {
-                        Ok(Some(w)) => w,
-                        _ => break,
-                    };
-                    let ok = !w.bank.is_empty()
-                        && payment_service::create_offer_manual_payment(
-                            graph,
-                            &state.tenant_id,
-                            &w.offer,
-                            &[w.lead.clone()],
-                            Some(&w.bank),
-                            state.default_due_hours,
-                            &state.payment_settings_seed,
-                        )
-                        .await
-                        .is_ok();
-                    let status = if ok {
-                        "created"
-                    } else if w.attempts >= 5 {
-                        "failed"
-                    } else {
-                        "retry"
-                    };
-                    let _=graph.run(query("MATCH (o:Offer {tenant_id:$tenant,offer_id:$offer,invoice_creation_nonce:$nonce}) SET o.invoice_creation_status=$status,o.invoice_creation_next=datetime()+duration('PT60S') REMOVE o.invoice_creation_nonce").param("tenant",state.tenant_id.clone()).param("offer",w.offer).param("nonce",w.nonce).param("status",status)).await;
+                for tenant in crate::utils::tenancy::worker_tenants(graph).await {
+                    for _ in 0..20 {
+                        let w = match claim(graph, &tenant, &guard).await {
+                            Ok(Some(w)) => w,
+                            _ => break,
+                        };
+                        let ok = !w.bank.is_empty()
+                            && payment_service::create_offer_manual_payment(
+                                graph,
+                                &tenant,
+                                &w.offer,
+                                &[w.lead.clone()],
+                                Some(&w.bank),
+                                state.default_due_hours,
+                                &state.payment_settings_seed.for_tenant(&tenant),
+                            )
+                            .await
+                            .is_ok();
+                        let status = if ok {
+                            "created"
+                        } else if w.attempts >= 5 {
+                            "failed"
+                        } else {
+                            "retry"
+                        };
+                        let _=graph.run(query("MATCH (o:Offer {tenant_id:$tenant,offer_id:$offer,invoice_creation_nonce:$nonce}) SET o.invoice_creation_status=$status,o.invoice_creation_next=datetime()+duration('PT60S') REMOVE o.invoice_creation_nonce").param("tenant",tenant.clone()).param("offer",w.offer).param("nonce",w.nonce).param("status",status)).await;
+                    }
                 }
             }
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
@@ -87,7 +89,10 @@ mod tests {
             r#"{"snapshotVersion":"offer-pricing-v1","currency":"IDR","amountDueNow":9000000}"#;
         let hash = hex::encode(Sha256::digest(json.as_bytes()));
         graph.run(query("CREATE (l:Lead {tenant_id:$id,lead_id:$id,email:'parent@example.invalid'})-[:HAS_STUDENT]->(s:Student {studentId:$id,applicantStatus:'offer_accepted'}) CREATE (s)-[:REQUIRES_DOCUMENT]->(:DocumentRequest {request_type:'application_document_pack',status:'approved'}) CREATE (s)-[:HAS_OFFER]->(o:Offer {offer_id:$id,tenant_id:$id,status:'accepted',auto_generated:true,bank_account_id:'BANK-A',invoice_creation_status:'queued',revision:1,pricing_snapshot_json:$json,pricing_snapshot_hash:$hash,terms_hash:'terms'}) CREATE (o)-[:ACCEPTED_VIA]->(:OfferAcceptance {status:'accepted',responded_at:datetime(),offer_revision:1,pricing_snapshot_hash:$hash,terms_hash:'terms'}) CREATE (:PaymentSettings {tenant_id:$id,manual_transfer_enabled:true,manual_bank_accounts_json:$banks})").param("id",id.clone()).param("json",json).param("hash",hash).param("banks",r#"[{"id":"BANK-A","bankName":"Test Bank","accountName":"Test School","accountNumber":"12345","enabled":true,"instructions":"Synthetic only"}]"#)).await.unwrap();
-        assert!(claim(&graph, "other-tenant", &guard).await.unwrap().is_none());
+        assert!(claim(&graph, "other-tenant", &guard)
+            .await
+            .unwrap()
+            .is_none());
         let w = claim(&graph, &id, &guard).await.unwrap().unwrap();
         assert_eq!(w.bank, "BANK-A");
         assert!(claim(&graph, &id, &guard).await.unwrap().is_none());

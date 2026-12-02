@@ -57,6 +57,24 @@ pub struct PaymentSettingsSeed {
     pub instructions: String,
 }
 
+impl PaymentSettingsSeed {
+    /// The seed for `tenant`'s first settings read. The configured bank
+    /// details belong to the deployment's single allow-listed tenant only;
+    /// any other tenant starts without bank accounts.
+    pub fn for_tenant(&self, tenant: &str) -> Self {
+        if self.tenant_id == tenant {
+            return self.clone();
+        }
+        Self {
+            tenant_id: tenant.to_string(),
+            bank_name: String::new(),
+            bank_account_name: String::new(),
+            bank_account_number: String::new(),
+            instructions: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePaymentSettings {

@@ -26,6 +26,7 @@ fn staff(email: &str, role: &str) -> AdminAuth {
         email: email.to_string(),
         roles: vec![role.to_string()],
         capability: false,
+        tenant: crate::utils::tenancy::LEGACY_TENANT_ID.into(),
     }
 }
 

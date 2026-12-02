@@ -74,7 +74,6 @@ async fn actual_owner_http_proof_receipt_and_scope_denials() {
         doku_secret_key: None,
         legacy_parent_payments_enabled: false,
         http_client: reqwest::Client::new(),
-        tenant_id: tenant.clone(),
         xendit_webhook_token: String::new(),
         default_currency: "IDR".into(),
         default_due_hours: 24,

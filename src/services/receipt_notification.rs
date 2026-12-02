@@ -29,23 +29,24 @@ async fn deliver_batch(
     guard: &ActivationGuard,
     client: &reqwest::Client,
 ) -> Result<(), neo4rs::Error> {
-    let ids = receipt_notification_repository::pending_ids(graph, &state.tenant_id, guard).await?;
-    for id in ids {
-        let nonce = uuid::Uuid::new_v4().to_string();
-        let Some(email) = claim(graph, &state.tenant_id, guard, &id, &nonce).await? else {
-            continue;
-        };
-        let payment =
-            payment_repository::find_by_id_for_tenant(graph, &id, &state.tenant_id).await?;
-        let sent = if let Some(payment) = payment.filter(|_| !email.trim().is_empty()) {
-            let (subject, body, html) = receipt_content(&payment, &state.frontend_url);
-            state.notification_post(client, "/api/email/v1/send")
-                .json(&serde_json::json!({"idempotencyKey":format!("receipt:{}:{}:email",state.tenant_id,id),"email":email,"subject":subject,"body":body,"html":html}))
-                .send().await.map(|r|r.status().is_success()).unwrap_or(false)
-        } else {
-            false
-        };
-        complete(graph, &state.tenant_id, &id, &nonce, sent).await?;
+    for tenant in &crate::utils::tenancy::worker_tenants(graph).await {
+        let ids = receipt_notification_repository::pending_ids(graph, tenant, guard).await?;
+        for id in ids {
+            let nonce = uuid::Uuid::new_v4().to_string();
+            let Some(email) = claim(graph, tenant, guard, &id, &nonce).await? else {
+                continue;
+            };
+            let payment = payment_repository::find_by_id_for_tenant(graph, &id, tenant).await?;
+            let sent = if let Some(payment) = payment.filter(|_| !email.trim().is_empty()) {
+                let (subject, body, html) = receipt_content(&payment, &state.frontend_url);
+                state.notification_post(client, "/api/email/v1/send")
+                    .json(&serde_json::json!({"idempotencyKey":format!("receipt:{}:{}:email",tenant,id),"email":email,"subject":subject,"body":body,"html":html}))
+                    .send().await.map(|r|r.status().is_success()).unwrap_or(false)
+            } else {
+                false
+            };
+            complete(graph, tenant, &id, &nonce, sent).await?;
+        }
     }
     Ok(())
 }
@@ -80,9 +81,11 @@ fn receipt_content(payment: &Payment, frontend: &str) -> (String, String, String
         .unwrap_or("Terverifikasi");
     let paid_at = chrono::DateTime::parse_from_rfc3339(paid_at)
         .map(|date| {
-            date.with_timezone(&chrono::FixedOffset::east_opt(7 * 3600).expect("UTC+7 is a valid offset"))
-                .format("%d %b %Y, %H:%M WIB")
-                .to_string()
+            date.with_timezone(
+                &chrono::FixedOffset::east_opt(7 * 3600).expect("UTC+7 is a valid offset"),
+            )
+            .format("%d %b %Y, %H:%M WIB")
+            .to_string()
         })
         .unwrap_or_else(|_| paid_at.to_string());
     let verified = payment.amount_verified.unwrap_or(payment.amount);
@@ -111,7 +114,10 @@ mod tests {
         let id = format!("receipt-{}", uuid::Uuid::new_v4());
         let guard = ActivationGuard::parse(Some("2000-01-01T00:00:00Z"), Some("*")).unwrap();
         graph.run(query("CREATE (l:Lead {tenant_id:$id,lead_id:$id,email:'parent@example.invalid'})-[:MADE_PAYMENT]->(:Payment {tenant_id:$id,payment_id:$id,status:'pending',payment_type:'application_fee'})").param("id",id.clone())).await.unwrap();
-        assert!(claim(&graph, &id, &guard, &id, "unpaid").await.unwrap().is_none());
+        assert!(claim(&graph, &id, &guard, &id, "unpaid")
+            .await
+            .unwrap()
+            .is_none());
         payment_repository::mark_paid(&graph, &id, None, None)
             .await
             .unwrap();
@@ -128,9 +134,15 @@ mod tests {
         assert_ne!(first.is_some(), second.is_some());
         let winner = if first.is_some() { "first" } else { "second" };
         complete(&graph, &id, &id, winner, false).await.unwrap();
-        assert!(claim(&graph, &id, &guard, &id, "early").await.unwrap().is_none());
+        assert!(claim(&graph, &id, &guard, &id, "early")
+            .await
+            .unwrap()
+            .is_none());
         graph.run(query("MATCH (p:Payment {payment_id:$id}) SET p.receipt_email_next_at=datetime()-duration({seconds:1})").param("id",id.clone())).await.unwrap();
-        assert!(claim(&graph, &id, &guard, &id, "retry").await.unwrap().is_some());
+        assert!(claim(&graph, &id, &guard, &id, "retry")
+            .await
+            .unwrap()
+            .is_some());
         complete(&graph, &id, &id, winner, true).await.unwrap();
         complete(&graph, &id, &id, "retry", true).await.unwrap();
         payment_repository::mark_paid(&graph, &id, None, None)
@@ -168,14 +180,20 @@ mod tests {
         )
         .await
         .unwrap());
-        assert!(claim(&graph, &id, &guard, &id, "manual").await.unwrap().is_some());
+        assert!(claim(&graph, &id, &guard, &id, "manual")
+            .await
+            .unwrap()
+            .is_some());
         graph.run(query("MATCH (p:Payment {payment_id:$id}) SET p.status='pending',p.provider='doku',p.receipt_email_status=null,p.receipt_email_next_at=null,p.receipt_email_attempts=0").param("id",id.clone())).await.unwrap();
         assert!(
             payment_repository::apply_doku_webhook(&graph, &id, &id, "paid", None)
                 .await
                 .unwrap()
         );
-        assert!(claim(&graph, &id, &guard, &id, "doku").await.unwrap().is_some());
+        assert!(claim(&graph, &id, &guard, &id, "doku")
+            .await
+            .unwrap()
+            .is_some());
         complete(&graph, &id, &id, "doku", true).await.unwrap();
         assert!(
             !payment_repository::apply_doku_webhook(&graph, &id, &id, "paid", None)

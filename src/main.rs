@@ -41,7 +41,6 @@ pub struct AppState {
     pub doku_secret_key: Option<String>,
     pub legacy_parent_payments_enabled: bool,
     pub http_client: reqwest::Client,
-    pub tenant_id: String,
     pub xendit_webhook_token: String,
     pub default_currency: String,
     pub default_due_hours: i64,
@@ -129,6 +128,9 @@ async fn main() {
         return;
     }
     let cfg = load();
+    utils::tenancy::init(utils::tenancy::Tenancy::from_env(
+        clients::outbound_http_client(),
+    ));
     let bootstrap = bootstrap_enabled(std::env::var("PAYMENT_BOOTSTRAP_ENABLED").ok().as_deref())
         .expect("invalid payment bootstrap configuration");
 
@@ -186,8 +188,11 @@ async fn main() {
         Ok(g) => {
             let arc = Arc::new(g);
             if bootstrap {
-                if let Err(e) = seed_fees(&arc, &cfg.tenant_id).await {
-                    warn!("seed failed (continuing): {e}");
+                // Seed data belongs to the one tenant a single-tenant deployment names.
+                if let Some(tenant) = utils::tenancy::current().sole() {
+                    if let Err(e) = seed_fees(&arc, tenant).await {
+                        warn!("seed failed (continuing): {e}");
+                    }
                 }
                 if let Err(e) = repositories::payment_repository::init_doku_indexes(&arc).await {
                     warn!("DOKU idempotency index initialization failed (continuing): {e}");
@@ -264,7 +269,10 @@ async fn main() {
     };
 
     let payment_settings_seed = PaymentSettingsSeed {
-        tenant_id: cfg.tenant_id.clone(),
+        tenant_id: utils::tenancy::current()
+            .sole()
+            .unwrap_or_default()
+            .to_string(),
         bank_name: cfg.manual_transfer_bank_name.clone(),
         bank_account_name: cfg.manual_transfer_account_name.clone(),
         bank_account_number: cfg.manual_transfer_account_number.clone(),
@@ -279,7 +287,6 @@ async fn main() {
         doku_secret_key: cfg.doku_secret_key.clone(),
         legacy_parent_payments_enabled: cfg.legacy_parent_payments_enabled,
         http_client: clients::outbound_http_client(),
-        tenant_id: cfg.tenant_id.clone(),
         xendit_webhook_token: cfg.xendit_webhook_token.clone(),
         default_currency: cfg.default_fee_currency.clone(),
         default_due_hours: cfg.default_fee_due_hours,

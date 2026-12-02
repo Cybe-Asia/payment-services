@@ -1,0 +1,571 @@
+//! ADR 0029 Decisions 3 and 10: the request decides the tenant, never the
+//! deployment. The SIS tenant registry (`docs/TENANT_REGISTRY.md` in
+//! sis-services) says which tenant serves a host and whether it may serve;
+//! answers are cached for at most 60 s. `TENANT_ID` (comma-separated) is only
+//! an allow-list that limits a silo or a staged rollout to the tenants it names.
+use axum::http::{HeaderMap, StatusCode};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// Tenant of records and Staff Directory members saved before ADR 0029 (the
+/// Auth T3 rule: a member without `tenantIds` belongs here).
+pub const LEGACY_TENANT_ID: &str = "TENANT-001";
+const TTL: Duration = Duration::from_secs(60);
+const SERVING: [&str; 2] = ["trial", "active"];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TenantError {
+    /// No tenant serves this request (unknown host, unknown or archived id).
+    Unknown,
+    /// The tenant exists but this caller or deployment may not act in it.
+    Forbidden,
+    /// The registry could not answer; fail closed.
+    Unavailable,
+}
+
+impl From<TenantError> for (StatusCode, String) {
+    fn from(e: TenantError) -> Self {
+        match e {
+            TenantError::Unknown => (StatusCode::NOT_FOUND, "Unknown tenant".into()),
+            TenantError::Forbidden => (StatusCode::FORBIDDEN, "Tenant not allowed".into()),
+            TenantError::Unavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Tenant registry unavailable".into(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    id: String,
+    serving: bool,
+}
+
+enum Source {
+    Registry {
+        base: String,
+        token: String,
+        http: reqwest::Client,
+    },
+    /// Fixed entries `(tenant, hosts, serving)`: tests and local runs.
+    Fixed(Vec<(String, Vec<String>, bool)>),
+    /// No registry configured: only a single allow-listed tenant can serve.
+    Off,
+}
+
+pub struct Tenancy {
+    allow: Option<Vec<String>>,
+    source: Source,
+    cache: Mutex<HashMap<String, (Instant, Option<Entry>)>>,
+}
+
+static CURRENT: std::sync::OnceLock<Tenancy> = std::sync::OnceLock::new();
+
+/// Install the process-wide registry view once at startup.
+pub fn init(tenancy: Tenancy) {
+    let _ = CURRENT.set(tenancy);
+}
+
+/// The registry view `init` installed. Tests that never call `init` get a
+/// pooled registry: `TENANT-001` (`parent.a.test`), `TENANT-B`
+/// (`parent.b.test`), any other id, and host `<id>.tenant.test` for it.
+pub fn current() -> &'static Tenancy {
+    CURRENT.get_or_init(|| {
+        if cfg!(test) {
+            Tenancy::fixed(
+                None,
+                &[
+                    (LEGACY_TENANT_ID, &["parent.a.test"], true),
+                    ("TENANT-B", &["parent.b.test"], true),
+                    ("*", &[], true),
+                ],
+            )
+        } else {
+            Tenancy::from_env(reqwest::Client::new())
+        }
+    })
+}
+
+fn allow_list(raw: &str) -> Option<Vec<String>> {
+    let list: Vec<String> = raw
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// The host the caller reached: the first `X-Forwarded-Host`, else `Host`,
+/// lower-cased without port. Public routes may trust it: it only selects
+/// which tenant's public pages answer, which anyone can visit anyway.
+pub fn request_host(headers: &HeaderMap) -> Option<String> {
+    let raw = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get("host"))?
+        .to_str()
+        .ok()?;
+    let host = raw.split(',').next()?.trim();
+    let host = host.rsplit_once(':').map_or(host, |(h, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            host
+        }
+    });
+    let host = host.to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+impl Tenancy {
+    /// `TENANT_REGISTRY_URL` (SIS origin) + `TENANT_REGISTRY_READ_TOKEN`, and
+    /// the optional `TENANT_ID` allow-list.
+    pub fn from_env(http: reqwest::Client) -> Self {
+        let var = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let allow = var("TENANT_ID").and_then(|raw| allow_list(&raw));
+        let source = match (
+            var("TENANT_REGISTRY_URL"),
+            var("TENANT_REGISTRY_READ_TOKEN"),
+        ) {
+            (Some(base), Some(token)) if base.starts_with("http") => {
+                Source::Registry { base, token, http }
+            }
+            _ => {
+                tracing::warn!(
+                    "TENANT_REGISTRY_URL/TENANT_REGISTRY_READ_TOKEN not set; only a single allow-listed TENANT_ID can serve"
+                );
+                Source::Off
+            }
+        };
+        Self {
+            allow,
+            source,
+            cache: Mutex::default(),
+        }
+    }
+
+    /// Fixed registry for tests: `(tenant, hosts, serving)`.
+    pub fn fixed(allow: Option<&str>, entries: &[(&str, &[&str], bool)]) -> Self {
+        Self {
+            allow: allow.and_then(allow_list),
+            source: Source::Fixed(
+                entries
+                    .iter()
+                    .map(|(t, hosts, serving)| {
+                        (
+                            t.to_string(),
+                            hosts.iter().map(|h| h.to_string()).collect(),
+                            *serving,
+                        )
+                    })
+                    .collect(),
+            ),
+            cache: Mutex::default(),
+        }
+    }
+
+    /// The one tenant the allow-list names (a silo or a staged rollout).
+    pub fn sole(&self) -> Option<&str> {
+        match self.allow.as_deref() {
+            Some([one]) => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Tenants named by the allow-list, if any.
+    pub fn allow_list(&self) -> Option<&[String]> {
+        self.allow.as_deref()
+    }
+
+    fn allowed(&self, id: &str) -> bool {
+        self.allow
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|t| t == id))
+    }
+
+    async fn lookup(&self, key: &str) -> Result<Option<Entry>, TenantError> {
+        if let Some((at, entry)) = self.cache.lock().unwrap().get(key) {
+            if at.elapsed() < TTL {
+                return Ok(entry.clone());
+            }
+        }
+        let entry = match &self.source {
+            Source::Off => return Ok(None),
+            Source::Fixed(list) => list
+                .iter()
+                .find(|(id, hosts, _)| match key.split_once(':') {
+                    Some(("id", v)) => id == v,
+                    Some(("host", v)) => hosts.iter().any(|h| h == v),
+                    _ => false,
+                })
+                .map(|(id, _, serving)| Entry {
+                    id: id.clone(),
+                    serving: *serving,
+                })
+                .or_else(|| {
+                    // A `*` entry serves any id, and host `<id>.tenant.test` (graph tests' random tenants).
+                    list.iter().any(|(id, _, _)| id == "*").then_some(())?;
+                    let id = match key.split_once(':')? {
+                        ("id", v) => v,
+                        ("host", v) => v.strip_suffix(".tenant.test")?,
+                        _ => return None,
+                    };
+                    Some(Entry {
+                        id: id.to_string(),
+                        serving: true,
+                    })
+                }),
+            Source::Registry { base, token, http } => {
+                let path = "/api/v1/sis-service/internal/tenants";
+                let request = match key.split_once(':') {
+                    Some(("id", v)) => http.get(format!("{base}{path}/{v}")),
+                    Some(("host", v)) => http.get(format!("{base}{path}")).query(&[("host", v)]),
+                    _ => return Ok(None),
+                };
+                let response = request
+                    .header("X-Internal-Token", token)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .map_err(|_| TenantError::Unavailable)?;
+                match response.status().as_u16() {
+                    404 => None,
+                    200 => {
+                        let body: serde_json::Value = response
+                            .json()
+                            .await
+                            .map_err(|_| TenantError::Unavailable)?;
+                        let id = body["tenantId"].as_str().ok_or(TenantError::Unavailable)?;
+                        let status = body["status"].as_str().unwrap_or_default();
+                        Some(Entry {
+                            id: id.to_string(),
+                            serving: SERVING.contains(&status),
+                        })
+                    }
+                    code => {
+                        tracing::warn!(status = code, "tenant registry refused a read");
+                        return Err(TenantError::Unavailable);
+                    }
+                }
+            }
+        };
+        self.cache
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), (Instant::now(), entry.clone()));
+        Ok(entry)
+    }
+
+    fn admit(&self, entry: Entry) -> Result<String, TenantError> {
+        if !entry.serving {
+            return Err(TenantError::Unknown);
+        }
+        if !self.allowed(&entry.id) {
+            return Err(TenantError::Forbidden);
+        }
+        Ok(entry.id)
+    }
+
+    /// A tenant named by id (service calls, workers): must serve and be allowed.
+    pub async fn by_id(&self, id: &str) -> Result<String, TenantError> {
+        match self.lookup(&format!("id:{id}")).await? {
+            Some(entry) => self.admit(entry),
+            // shortcut: without a registry only the single allow-listed tenant serves; remove once every deployment sets TENANT_REGISTRY_READ_TOKEN.
+            None if matches!(self.source, Source::Off) && self.sole() == Some(id) => {
+                Ok(id.to_string())
+            }
+            None => Err(TenantError::Unknown),
+        }
+    }
+
+    /// Tenant of the request host; `None` when no host or an unknown one.
+    async fn host_tenant(&self, headers: &HeaderMap) -> Result<Option<String>, TenantError> {
+        let Some(host) = request_host(headers) else {
+            return Ok(None);
+        };
+        match self.lookup(&format!("host:{host}")).await? {
+            Some(entry) => self.admit(entry).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Public routes: the tenant serving the request host. An unknown host is
+    /// refused, except in a single-tenant deployment.
+    pub async fn for_public(&self, headers: &HeaderMap) -> Result<String, TenantError> {
+        if let Some(tenant) = self.host_tenant(headers).await? {
+            return Ok(tenant);
+        }
+        // shortcut: BFFs that call this service server-side do not forward the browser host yet; a single-tenant deployment answers for its tenant. Pooled deployments refuse.
+        match self.sole() {
+            Some(sole) => self.by_id(sole).await,
+            None => Err(TenantError::Unknown),
+        }
+    }
+
+    /// Signed-in callers: the tenant comes from the caller's memberships
+    /// (`home`, never empty for a real caller). The request host picks among
+    /// them; the tenant must be one of `home`.
+    pub async fn for_member(
+        &self,
+        headers: &HeaderMap,
+        home: &[String],
+    ) -> Result<String, TenantError> {
+        let tenant = match self.host_tenant(headers).await? {
+            Some(tenant) => tenant,
+            None => match (self.sole(), home) {
+                (Some(sole), _) => self.by_id(sole).await?,
+                (None, [one]) => self.by_id(one).await?,
+                _ => return Err(TenantError::Unknown),
+            },
+        };
+        if home.contains(&tenant) {
+            Ok(tenant)
+        } else {
+            Err(TenantError::Forbidden)
+        }
+    }
+
+    /// Service-to-service calls name the tenant in `X-Tenant-Id`.
+    pub async fn for_service(&self, headers: &HeaderMap) -> Result<String, TenantError> {
+        match headers.get("x-tenant-id").and_then(|v| v.to_str().ok()) {
+            Some(id) if !id.trim().is_empty() => self.by_id(id.trim()).await,
+            // shortcut: callers that do not send X-Tenant-Id yet keep working in a single-tenant deployment only.
+            _ => match self.sole() {
+                Some(sole) => self.by_id(sole).await,
+                None => Err(TenantError::Unknown),
+            },
+        }
+    }
+}
+
+/// Tenants the background workers serve: the `TENANT_ID` allow-list, else
+/// every serving `Tenant` the SIS registry wrote to the shared graph.
+pub async fn worker_tenants(graph: &neo4rs::Graph) -> Vec<String> {
+    if let Some(list) = current().allow_list() {
+        return list.to_vec();
+    }
+    let mut tenants = Vec::new();
+    if let Ok(mut rows) = graph
+        .execute(neo4rs::query(
+            "MATCH (t:Tenant) WHERE t.status IN ['trial','active'] RETURN t.tenant_id AS id",
+        ))
+        .await
+    {
+        while let Ok(Some(row)) = rows.next().await {
+            if let Some(id) = row.get::<String>("id") {
+                tenants.push(id);
+            }
+        }
+    }
+    tenants
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
+    }
+
+    fn two(allow: Option<&str>) -> Tenancy {
+        Tenancy::fixed(
+            allow,
+            &[
+                ("TENANT-001", &["parent.a.test"], true),
+                ("TENANT-002", &["parent.b.test"], true),
+                ("TENANT-003", &["parent.c.test"], false),
+            ],
+        )
+    }
+
+    #[test]
+    fn host_is_forwarded_first_lowercase_without_port() {
+        assert_eq!(
+            request_host(&headers(&[
+                ("host", "payment-service:8080"),
+                ("x-forwarded-host", "Parent.B.test:443, proxy")
+            ])),
+            Some("parent.b.test".into())
+        );
+        assert_eq!(
+            request_host(&headers(&[("host", "parent.a.test")])),
+            Some("parent.a.test".into())
+        );
+        assert_eq!(request_host(&HeaderMap::new()), None);
+    }
+
+    #[tokio::test]
+    async fn public_routes_take_the_host_and_refuse_unknown_hosts_when_pooled() {
+        let t = two(None);
+        let at = |h: &'static str| headers(&[("host", h)]);
+        assert_eq!(
+            t.for_public(&at("parent.b.test")).await,
+            Ok("TENANT-002".into())
+        );
+        assert_eq!(
+            t.for_public(&at("evil.test")).await,
+            Err(TenantError::Unknown)
+        );
+        assert_eq!(
+            t.for_public(&HeaderMap::new()).await,
+            Err(TenantError::Unknown)
+        );
+        // A suspended tenant does not serve.
+        assert_eq!(
+            t.for_public(&at("parent.c.test")).await,
+            Err(TenantError::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_allow_list_limits_and_a_single_tenant_answers_internal_hosts() {
+        let t = two(Some("TENANT-001"));
+        let at = |h: &'static str| headers(&[("host", h)]);
+        assert_eq!(
+            t.for_public(&at("payment-service")).await,
+            Ok("TENANT-001".into())
+        );
+        assert_eq!(
+            t.for_public(&at("parent.b.test")).await,
+            Err(TenantError::Forbidden)
+        );
+        assert_eq!(t.by_id("TENANT-002").await, Err(TenantError::Forbidden));
+    }
+
+    #[tokio::test]
+    async fn members_act_only_in_their_own_tenant() {
+        let t = two(None);
+        let a = vec!["TENANT-001".to_string()];
+        let at = |h: &'static str| headers(&[("host", h)]);
+        assert_eq!(t.for_member(&at("svc"), &a).await, Ok("TENANT-001".into()));
+        assert_eq!(
+            t.for_member(&at("parent.a.test"), &a).await,
+            Ok("TENANT-001".into())
+        );
+        assert_eq!(
+            t.for_member(&at("parent.b.test"), &a).await,
+            Err(TenantError::Forbidden)
+        );
+        let both = vec!["TENANT-001".to_string(), "TENANT-002".to_string()];
+        assert_eq!(
+            t.for_member(&at("svc"), &both).await,
+            Err(TenantError::Unknown)
+        );
+        assert_eq!(
+            t.for_member(&at("parent.b.test"), &both).await,
+            Ok("TENANT-002".into())
+        );
+        assert_eq!(
+            t.for_member(&at("svc"), &[]).await,
+            Err(TenantError::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn services_name_the_tenant() {
+        let t = two(None);
+        assert_eq!(
+            t.for_service(&headers(&[("x-tenant-id", "TENANT-002")]))
+                .await,
+            Ok("TENANT-002".into())
+        );
+        assert_eq!(
+            t.for_service(&HeaderMap::new()).await,
+            Err(TenantError::Unknown)
+        );
+        assert_eq!(
+            t.for_service(&headers(&[("x-tenant-id", "TENANT-404")]))
+                .await,
+            Err(TenantError::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_registry_only_the_sole_tenant_serves() {
+        let off = |allow: Option<&str>| Tenancy {
+            allow: allow.and_then(allow_list),
+            source: Source::Off,
+            cache: Mutex::default(),
+        };
+        let any = headers(&[("host", "parent.a.test")]);
+        assert_eq!(
+            off(Some("TENANT-001")).for_public(&any).await,
+            Ok("TENANT-001".into())
+        );
+        assert_eq!(off(None).for_public(&any).await, Err(TenantError::Unknown));
+        assert_eq!(
+            off(Some("TENANT-001,TENANT-002")).for_public(&any).await,
+            Err(TenantError::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_answers_are_read_over_http_and_cached() {
+        use axum::{extract::Query, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/api/v1/sis-service/internal/tenants",
+            get(
+                move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        if headers.get("x-internal-token").map(|v| v.as_bytes())
+                            != Some(b"read-token")
+                        {
+                            return (StatusCode::UNAUTHORIZED, String::new());
+                        }
+                        match q.get("host").map(String::as_str) {
+                            Some("parent.b.test") => (
+                                StatusCode::OK,
+                                r#"{"tenantId":"TENANT-002","status":"active"}"#.into(),
+                            ),
+                            _ => (StatusCode::NOT_FOUND, String::new()),
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let t = Tenancy {
+            allow: None,
+            source: Source::Registry {
+                base: format!("http://{addr}"),
+                token: "read-token".into(),
+                http: reqwest::Client::new(),
+            },
+            cache: Mutex::default(),
+        };
+        let b = headers(&[("host", "parent.b.test")]);
+        assert_eq!(t.for_public(&b).await, Ok("TENANT-002".into()));
+        assert_eq!(t.for_public(&b).await, Ok("TENANT-002".into()));
+        assert_eq!(
+            t.for_public(&headers(&[("host", "x.test")])).await,
+            Err(TenantError::Unknown)
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "second read came from the cache"
+        );
+    }
+}

@@ -54,7 +54,6 @@ async fn parent_manual_payment_http_saved_retry_and_revocation() {
         doku_secret_key: None,
         legacy_parent_payments_enabled: true,
         http_client: reqwest::Client::new(),
-        tenant_id: tenant.clone(),
         xendit_webhook_token: String::new(),
         default_currency: "IDR".into(),
         default_due_hours: 24,
@@ -92,7 +91,17 @@ async fn parent_manual_payment_http_saved_retry_and_revocation() {
     let server = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    let client = reqwest::Client::new();
+    // The parent later owns a lead in another tenant too, so it names this
+    // tenant's host as a browser would (ADR 0029).
+    let mut host = reqwest::header::HeaderMap::new();
+    host.insert(
+        "x-forwarded-host",
+        format!("{tenant}.tenant.test").parse().unwrap(),
+    );
+    let client = reqwest::Client::builder()
+        .default_headers(host)
+        .build()
+        .unwrap();
     let payload = json!({"admissionId":lead,"paymentType":"application_fee"});
     let created = client
         .post(format!("{base}/manual"))

@@ -80,8 +80,11 @@ pub fn fresh(kept: &str) -> String {
 /// one branch: `billing.school_invoice.manage` held at this school or for its
 /// whole tenant, and the actor's own membership naming both. `$capable` is false
 /// unless `with_capability` filled the reach, so the rule is then unchanged.
+/// An unscoped Owner reaches every school of its home tenants only (ADR 0029,
+/// Auth T3 rule: no `tenantIds` means `TENANT-001`).
 pub fn scope(school: &str, tenant: &str) -> String {
-    format!("((any(role IN coalesce(actor.roles,[]) WHERE role IN $roles) AND ((('owner' IN coalesce(actor.roles,[])) AND size(coalesce(actor.schoolIds,[]))=0 AND size(coalesce(actor.tenantIds,[]))=0) OR ({school} IN coalesce(actor.schoolIds,[]) AND {tenant} IN coalesce(actor.tenantIds,[])))) OR ($capable AND ({tenant} IN $capable_tenants OR ({tenant}+'|'+{school}) IN $capable_schools) AND {school} IN coalesce(actor.schoolIds,[]) AND {tenant} IN coalesce(actor.tenantIds,[])))")
+    let legacy = crate::utils::tenancy::LEGACY_TENANT_ID;
+    format!("((any(role IN coalesce(actor.roles,[]) WHERE role IN $roles) AND ((('owner' IN coalesce(actor.roles,[])) AND size(coalesce(actor.schoolIds,[]))=0 AND {tenant} IN (CASE WHEN size(coalesce(actor.tenantIds,[]))=0 THEN ['{legacy}'] ELSE actor.tenantIds END)) OR ({school} IN coalesce(actor.schoolIds,[]) AND {tenant} IN coalesce(actor.tenantIds,[])))) OR ($capable AND ({tenant} IN $capable_tenants OR ({tenant}+'|'+{school}) IN $capable_schools) AND {school} IN coalesce(actor.schoolIds,[]) AND {tenant} IN coalesce(actor.tenantIds,[])))")
 }
 
 impl Staff {

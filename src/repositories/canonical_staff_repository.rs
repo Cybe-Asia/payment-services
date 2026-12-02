@@ -57,6 +57,27 @@ pub async fn sole_member(graph: &Graph, user_id: &str) -> Result<Option<String>,
     Ok(row.get::<String>("id").filter(|id| !id.is_empty()))
 }
 
+/// Home tenants of a User's Staff Member (Auth T3 rule): its `tenantIds`, or
+/// `TENANT-001` when it has none or the User is not linked (legacy accounts).
+pub async fn home_tenants(graph: &Graph, user_id: &str) -> Result<Vec<String>, ServiceError> {
+    let unavailable = |_| "Staff authorization unavailable".to_string();
+    let mut rows = graph
+        .execute(
+            query("MATCH (:User {id:$userId})-[:STAFF_MEMBER]->(s:StaffMember) RETURN coalesce(s.tenantIds,[]) AS tenants LIMIT 2")
+                .param("userId", user_id.to_string()),
+        )
+        .await
+        .map_err(unavailable)?;
+    let mut tenants = match rows.next().await.map_err(unavailable)? {
+        Some(row) => row.get::<Vec<String>>("tenants").unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if tenants.is_empty() {
+        tenants.push(crate::utils::tenancy::LEGACY_TENANT_ID.to_string());
+    }
+    Ok(tenants)
+}
+
 pub async fn resolve_staff(graph: &Graph, user_id: &str) -> Result<CanonicalStaff, ServiceError> {
     // A lead session is an applicant, never a staff identity, even when the
     // lead is linked to a staff member's User.

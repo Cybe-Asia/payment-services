@@ -4,12 +4,16 @@ use neo4rs::{Graph, Query};
 
 use crate::utils::capabilities::{self, Gate};
 use crate::utils::jwt::{decode_session_claims, Claims};
+use crate::utils::tenancy;
 
 #[derive(Debug, Clone)]
 pub struct ParentAuth {
     pub subject: String,
     pub email: Option<String>,
+    /// Owned leads of `tenant` only.
     pub lead_ids: Vec<String>,
+    /// The request's tenant, one of the tenants of the parent's leads.
+    pub tenant: String,
 }
 
 #[derive(Debug, Clone)]
@@ -20,30 +24,35 @@ pub struct AdminAuth {
     /// The gate opened through a tenant-wide SIS capability (ADR 0018 slice 6),
     /// not through a role. Such a holder reaches leads like admissions staff.
     pub capability: bool,
+    /// The request's tenant: one of the member's home tenants (ADR 0029).
+    pub tenant: String,
 }
 
 impl AdminAuth {
-    fn owner(email: String) -> Self {
+    fn owner(email: String, tenant: String) -> Self {
         Self {
             email,
             roles: vec!["owner".to_string()],
             capability: false,
+            tenant,
         }
     }
 
-    fn by_role(email: String, roles: Vec<String>) -> Self {
+    fn by_role(email: String, roles: Vec<String>, tenant: String) -> Self {
         Self {
             email,
             roles,
             capability: false,
+            tenant,
         }
     }
 
-    fn by_capability(email: String, roles: Vec<String>) -> Self {
+    fn by_capability(email: String, roles: Vec<String>, tenant: String) -> Self {
         Self {
             email,
             roles,
             capability: true,
+            tenant,
         }
     }
 
@@ -88,9 +97,23 @@ pub async fn require_parent_auth(
     jwt_secret: &str,
 ) -> Result<ParentAuth, (StatusCode, String)> {
     let claims = claims_from_bearer(headers, jwt_secret)?;
-    let (email, lead_ids) = resolve_owned_leads(graph, &claims)
+    let (email, owned) = resolve_owned_leads(graph, &claims)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.into_public()))?;
+    let mut home: Vec<String> = owned.iter().map(|(_, t)| t.clone()).collect();
+    home.sort();
+    home.dedup();
+    let tenant = match tenancy::current().for_member(headers, &home).await {
+        Ok(tenant) => tenant,
+        // No lead of this parent in the request's tenant: same answer as no lead at all.
+        Err(tenancy::TenantError::Forbidden | tenancy::TenantError::Unknown) => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let lead_ids: Vec<String> = owned
+        .into_iter()
+        .filter(|(_, t)| *t == tenant)
+        .map(|(id, _)| id)
+        .collect();
 
     if lead_ids.is_empty() {
         return Err((
@@ -103,6 +126,7 @@ pub async fn require_parent_auth(
         subject: claims.sub,
         email,
         lead_ids,
+        tenant,
     })
 }
 
@@ -124,6 +148,7 @@ pub async fn require_admin(
                 )
             })?,
     };
+    let tenant = staff_tenant(graph, headers, &claims.sub).await?;
 
     use crate::repositories::canonical_staff_repository::{resolve_admin, CanonicalAdmin};
     match resolve_admin(graph, &claims.sub)
@@ -136,7 +161,7 @@ pub async fn require_admin(
                 .as_ref()
                 .is_none_or(|expected| expected == &id) =>
         {
-            return Ok(AdminAuth::owner(email))
+            return Ok(AdminAuth::owner(email, tenant))
         }
         CanonicalAdmin::Owner(_) => {
             return Err((StatusCode::FORBIDDEN, "Staff identity mismatch".into()))
@@ -154,7 +179,7 @@ pub async fn require_admin(
         return Err((StatusCode::FORBIDDEN, "Admin access required".to_string()));
     }
 
-    Ok(AdminAuth::owner(email))
+    Ok(AdminAuth::owner(email, tenant))
 }
 
 /// Staff gate for the marketing-assisted payment endpoints.
@@ -183,6 +208,7 @@ pub async fn require_staff(
                 )
             })?,
     };
+    let tenant = staff_tenant(graph, headers, &claims.sub).await?;
 
     use crate::repositories::canonical_staff_repository::{resolve_staff, CanonicalStaff};
     match resolve_staff(graph, &claims.sub)
@@ -199,16 +225,26 @@ pub async fn require_staff(
             }
             let roles = staff_roles(roles);
             if !roles.is_empty() {
-                return Ok(AdminAuth::by_role(email, roles));
+                return Ok(AdminAuth::by_role(email, roles, tenant));
             }
-            if capability_opens(graph, headers, &claims, Gate::AssistedSubmit, Some(&id)).await {
-                return Ok(AdminAuth::by_capability(email, roles));
+            if capability_opens(
+                graph,
+                headers,
+                &claims,
+                Gate::AssistedSubmit,
+                Some(&id),
+                &tenant,
+            )
+            .await
+            {
+                return Ok(AdminAuth::by_capability(email, roles, tenant));
             }
             return Err((StatusCode::FORBIDDEN, "Staff access required".into()));
         }
         CanonicalStaff::Denied => {
-            if capability_opens(graph, headers, &claims, Gate::AssistedSubmit, None).await {
-                return Ok(AdminAuth::by_capability(email, Vec::new()));
+            if capability_opens(graph, headers, &claims, Gate::AssistedSubmit, None, &tenant).await
+            {
+                return Ok(AdminAuth::by_capability(email, Vec::new(), tenant));
             }
             return Err((StatusCode::FORBIDDEN, "Staff access required".into()));
         }
@@ -219,14 +255,14 @@ pub async fn require_staff(
     }
 
     if is_admin_email(&email) {
-        return Ok(AdminAuth::owner(email));
+        return Ok(AdminAuth::owner(email, tenant));
     }
 
     // Legacy accounts: only recognised staff roles count (a parent's
     // `User.roles = ['parent']` must never open staff endpoints).
     let roles = staff_roles(staff_roles_for_email(graph, &email).await?);
     if !roles.is_empty() {
-        return Ok(AdminAuth::by_role(email, roles));
+        return Ok(AdminAuth::by_role(email, roles, tenant));
     }
     Err((StatusCode::FORBIDDEN, "Staff access required".to_string()))
 }
@@ -283,6 +319,38 @@ pub async fn staff_can_reach_lead(
         .unwrap_or(false))
 }
 
+/// Whether a Lead (or a Student's Lead) of `tenant` has this id; a lead of
+/// another tenant answers like a missing one (ADR 0029).
+pub async fn lead_in_tenant(
+    graph: &Graph,
+    lead_or_student_id: &str,
+    tenant: &str,
+) -> Result<bool, (StatusCode, String)> {
+    let q = Query::new(
+        "MATCH (l:Lead) WHERE (l.lead_id = $id \
+            OR EXISTS { MATCH (l)-[:HAS_STUDENT]->(:Student {studentId:$id}) }) \
+           AND coalesce(l.tenant_id, $legacy) = $tenant \
+         RETURN count(l) > 0 AS found"
+            .to_string(),
+    )
+    .param("id", lead_or_student_id.to_string())
+    .param("tenant", tenant.to_string())
+    .param("legacy", tenancy::LEGACY_TENANT_ID);
+    let unavailable = |e: neo4rs::Error| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ServiceError::failed("lead tenant lookup")(e).into_public(),
+        )
+    };
+    let mut rows = graph.execute(q).await.map_err(unavailable)?;
+    Ok(rows
+        .next()
+        .await
+        .map_err(unavailable)?
+        .and_then(|row| row.get::<bool>("found"))
+        .unwrap_or(false))
+}
+
 /// Roles allowed to APPROVE money: finance, admissions managers and owner.
 /// Marketing (any level) and admissions staff can submit evidence via
 /// `require_staff`, never confirm it; the reviewer must also differ from
@@ -329,6 +397,7 @@ pub async fn require_finance(
                 )
             })?,
     };
+    let tenant = staff_tenant(graph, headers, &claims.sub).await?;
 
     use crate::repositories::canonical_staff_repository::{resolve_staff, CanonicalStaff};
     match resolve_staff(graph, &claims.sub)
@@ -344,16 +413,34 @@ pub async fn require_finance(
                 return Err((StatusCode::FORBIDDEN, "Staff identity mismatch".into()));
             }
             if finance_roles_allowed(&roles, approve) {
-                return Ok(AdminAuth::by_role(email, staff_roles(roles)));
+                return Ok(AdminAuth::by_role(email, staff_roles(roles), tenant));
             }
-            if capability_opens(graph, headers, &claims, Gate::finance(approve), Some(&id)).await {
-                return Ok(AdminAuth::by_capability(email, staff_roles(roles)));
+            if capability_opens(
+                graph,
+                headers,
+                &claims,
+                Gate::finance(approve),
+                Some(&id),
+                &tenant,
+            )
+            .await
+            {
+                return Ok(AdminAuth::by_capability(email, staff_roles(roles), tenant));
             }
             return Err((StatusCode::FORBIDDEN, "Finance access required".into()));
         }
         CanonicalStaff::Denied => {
-            if capability_opens(graph, headers, &claims, Gate::finance(approve), None).await {
-                return Ok(AdminAuth::by_capability(email, Vec::new()));
+            if capability_opens(
+                graph,
+                headers,
+                &claims,
+                Gate::finance(approve),
+                None,
+                &tenant,
+            )
+            .await
+            {
+                return Ok(AdminAuth::by_capability(email, Vec::new(), tenant));
             }
             return Err((StatusCode::FORBIDDEN, "Finance access required".into()));
         }
@@ -364,12 +451,12 @@ pub async fn require_finance(
     }
 
     if !approve && is_admin_email(&email) {
-        return Ok(AdminAuth::owner(email));
+        return Ok(AdminAuth::owner(email, tenant));
     }
 
     let roles = staff_roles_for_email(graph, &email).await?;
     if finance_roles_allowed(&roles, approve) {
-        return Ok(AdminAuth::by_role(email, staff_roles(roles)));
+        return Ok(AdminAuth::by_role(email, staff_roles(roles), tenant));
     }
     Err((
         StatusCode::FORBIDDEN,
@@ -400,6 +487,7 @@ async fn capability_opens(
     claims: &Claims,
     gate: Gate,
     linked: Option<&str>,
+    tenant: &str,
 ) -> bool {
     if !capabilities::enabled() {
         return false;
@@ -419,13 +507,21 @@ async fn capability_opens(
         return false;
     }
     let answer = capabilities::held(&token, gate.codes()).await;
-    capabilities::decide(
-        false,
-        Some(staff),
-        gate,
-        &capabilities::tenant(),
-        Some(&answer),
-    )
+    capabilities::decide(false, Some(staff), gate, tenant, Some(&answer))
+}
+
+/// The request's tenant for a staff caller: one of its home tenants
+/// (`StaffMember.tenantIds`, or `TENANT-001` for members saved before ADR 0029
+/// and for legacy allowlist accounts, the Auth T3 rule).
+async fn staff_tenant(
+    graph: &Graph,
+    headers: &HeaderMap,
+    subject: &str,
+) -> Result<String, (StatusCode, String)> {
+    let home = crate::repositories::canonical_staff_repository::home_tenants(graph, subject)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.into_public()))?;
+    Ok(tenancy::current().for_member(headers, &home).await?)
 }
 
 /// The bearer, only when it is Auth's typed staff credential (already verified
@@ -577,61 +673,60 @@ fn is_admin_email(email: &str) -> bool {
         .any(|e| !e.is_empty() && e == requester)
 }
 
+/// The parent's leads as `(lead id, tenant)`; a lead saved before ADR 0029
+/// without `tenant_id` belongs to `TENANT-001`.
 async fn resolve_owned_leads(
     graph: &Graph,
     claims: &Claims,
-) -> Result<(Option<String>, Vec<String>), ServiceError> {
-    if claims.sub.starts_with("LEAD-") {
-        let q = Query::new(
+) -> Result<(Option<String>, Vec<(String, String)>), ServiceError> {
+    let (cypher, key) = if claims.sub.starts_with("LEAD-") {
+        (
             "MATCH (seed:Lead {lead_id: $seed}) \
              OPTIONAL MATCH (u:User)-[:HAS_APPLICATION]->(seed) \
              OPTIONAL MATCH (u)-[:HAS_APPLICATION]->(l:Lead) \
-             WITH seed, collect(DISTINCT l.lead_id) AS linked \
-             RETURN seed.email AS email, \
-                    CASE WHEN size(linked) = 0 THEN [seed.lead_id] ELSE linked END AS ids"
-                .to_string(),
+             WITH seed, collect(DISTINCT l) AS linked \
+             WITH seed.email AS email, CASE WHEN size(linked) = 0 THEN [seed] ELSE linked END AS leads \
+             RETURN email, [x IN leads | x.lead_id] AS ids, \
+                    [x IN leads | coalesce(x.tenant_id, $legacy)] AS tenants",
+            "seed",
         )
-        .param("seed", claims.sub.clone());
-
-        let mut res = graph
-            .execute(q)
-            .await
-            .map_err(ServiceError::failed("lead auth lookup"))?;
-        if let Some(row) = res
-            .next()
-            .await
-            .map_err(ServiceError::failed("lead auth row"))?
-        {
-            let email = row.get::<String>("email");
-            let ids = row.get::<Vec<String>>("ids").unwrap_or_default();
-            return Ok((email, ids));
-        }
-        return Ok((claims.email.clone(), Vec::new()));
-    }
-
-    let q = Query::new(
-        "MATCH (u:User {id: $id}) \
-         OPTIONAL MATCH (u)-[:HAS_APPLICATION]->(l:Lead) \
-         RETURN u.email AS email, collect(DISTINCT l.lead_id) AS ids"
-            .to_string(),
-    )
-    .param("id", claims.sub.clone());
-
+    } else {
+        (
+            "MATCH (u:User {id: $seed}) \
+             OPTIONAL MATCH (u)-[:HAS_APPLICATION]->(l:Lead) \
+             WITH u.email AS email, collect(DISTINCT l) AS leads \
+             RETURN email, [x IN leads | x.lead_id] AS ids, \
+                    [x IN leads | coalesce(x.tenant_id, $legacy)] AS tenants",
+            "user",
+        )
+    };
+    let q = Query::new(cypher.to_string())
+        .param("seed", claims.sub.clone())
+        .param("legacy", tenancy::LEGACY_TENANT_ID);
     let mut res = graph
         .execute(q)
         .await
-        .map_err(ServiceError::failed("user auth lookup"))?;
-    if let Some(row) = res
+        .map_err(ServiceError::failed(if key == "seed" {
+            "lead auth lookup"
+        } else {
+            "user auth lookup"
+        }))?;
+    let Some(row) = res
         .next()
         .await
-        .map_err(ServiceError::failed("user auth row"))?
-    {
-        let email = row.get::<String>("email").or_else(|| claims.email.clone());
-        let ids = row.get::<Vec<String>>("ids").unwrap_or_default();
-        Ok((email, ids))
+        .map_err(ServiceError::failed("lead auth row"))?
+    else {
+        return Ok((claims.email.clone(), Vec::new()));
+    };
+    let email = row.get::<String>("email");
+    let email = if key == "seed" {
+        email
     } else {
-        Ok((claims.email.clone(), Vec::new()))
-    }
+        email.or_else(|| claims.email.clone())
+    };
+    let ids = row.get::<Vec<String>>("ids").unwrap_or_default();
+    let tenants = row.get::<Vec<String>>("tenants").unwrap_or_default();
+    Ok((email, ids.into_iter().zip(tenants).collect()))
 }
 
 async fn resolve_email_for_subject(
@@ -706,17 +801,23 @@ mod tests {
             staff_roles(roles(&["parent", "marketing_staff"])),
             roles(&["marketing_staff"])
         );
-        let auth = |values: &[&str]| AdminAuth::by_role("staff@example.test".into(), roles(values));
+        let auth = |values: &[&str]| {
+            AdminAuth::by_role("staff@example.test".into(), roles(values), "T".into())
+        };
         assert!(auth(&["marketing_staff"]).lead_scoped());
         assert!(!auth(&["marketing_staff", "finance_approver"]).lead_scoped());
         assert!(!auth(&["marketing_manager"]).lead_scoped());
-        assert!(!AdminAuth::owner("o@example.test".into()).lead_scoped());
+        assert!(!AdminAuth::owner("o@example.test".into(), "T".into()).lead_scoped());
         // A tenant-wide capability holder reaches leads like admissions staff.
-        assert!(!AdminAuth::by_capability("c@example.test".into(), vec![]).lead_scoped());
         assert!(
-            !AdminAuth::by_capability("c@example.test".into(), roles(&["marketing_staff"]))
-                .lead_scoped()
+            !AdminAuth::by_capability("c@example.test".into(), vec![], "T".into()).lead_scoped()
         );
+        assert!(!AdminAuth::by_capability(
+            "c@example.test".into(),
+            roles(&["marketing_staff"]),
+            "T".into()
+        )
+        .lead_scoped());
     }
 
     /// ADR 0018 slice 6 day-one equality: without a held capability (not asked,

@@ -537,6 +537,7 @@ fn staff_claims_from_bearer(
         _exp: typed.exp as usize,
         email: None,
         scope: Some(typed.scope),
+        admission_id: None,
     })
 }
 

@@ -13,6 +13,9 @@ pub struct Claims {
     pub email: Option<String>,
     #[serde(default)]
     pub scope: Option<String>,
+    /// Only otp-services' Parent sign-in proof carries this; Auth sessions and magic links never do.
+    #[serde(default, rename = "admissionId")]
+    pub admission_id: Option<String>,
 }
 
 pub fn decode_session_claims(token: &str, secret: &str) -> Result<Claims, ServiceError> {
@@ -25,6 +28,11 @@ pub fn decode_session_claims(token: &str, secret: &str) -> Result<Claims, Servic
 
     if data.claims.scope.is_some() {
         return Err("token scope mismatch".into());
+    }
+    // The OTP proof is single-use input to Auth's session exchange (eligibility, revocation),
+    // never a session itself.
+    if data.claims.admission_id.is_some() {
+        return Err("sign-in proof is not a session".into());
     }
 
     Ok(data.claims)
@@ -116,5 +124,34 @@ mod staff_tests {
         ] {
             assert!(decode_staff_api_claims(&token(Some((key, value))), KEY, ISSUER).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod session_claims_tests {
+    use super::decode_session_claims;
+    use serde_json::json;
+
+    const KEY: &str = "payment-session-claims-test-key-32b";
+
+    fn sign(claims: serde_json::Value) -> String {
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_secret(KEY.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn auth_sessions_and_magic_links_pass_but_otp_proofs_and_scoped_tokens_do_not() {
+        let exp = 4_102_444_800u64;
+        // Auth access token shape.
+        assert!(decode_session_claims(&sign(json!({"sub":"5f0c","email":"p@example.test","role":"parent","exp":exp})), KEY).is_ok());
+        // admission-services magic-link session.
+        assert!(decode_session_claims(&sign(json!({"sub":"LEAD-1","exp":exp})), KEY).is_ok());
+        // otp-services parent-login proof.
+        assert!(decode_session_claims(&sign(json!({"sub":"5f0c","admissionId":"LEAD-1","email":"p@example.test","role":"parent","exp":exp})), KEY).is_err());
+        assert!(decode_session_claims(&sign(json!({"sub":"5f0c","role":"parent","exp":exp,"scope":"password_setup"})), KEY).is_err());
     }
 }

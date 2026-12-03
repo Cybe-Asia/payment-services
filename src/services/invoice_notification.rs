@@ -307,4 +307,38 @@ mod tests {
         assert!(body.contains("bukan bukti pembayaran lunas"));
         assert!(body.contains("https://school.test/parent/dashboard"));
     }
+
+    #[tokio::test]
+    async fn tenant_001_invoice_email_is_unchanged_and_another_tenant_carries_its_own() {
+        use sha2::{Digest, Sha256};
+        let payment: Payment=serde_json::from_value(serde_json::json!({"paymentId":"p","tenantId":"TENANT-001","paymentType":"enrolment_fee","status":"awaiting_proof","amount":1200000,"currency":"IDR","paymentMethod":"manual_transfer","manualReference":"INV-1","bankName":"Test Bank","bankAccountNumber":"123","bankAccountName":"School"})).unwrap();
+        let (subject, body) = invoice_content(&payment, "https://school.test/");
+        let iiec = crate::utils::branded_email::Brand::of(crate::utils::tenancy::LEGACY_TENANT_ID)
+            .await
+            .unwrap();
+        let html = crate::utils::branded_email::branded_html(&iiec, &body, "https://school.test/");
+        // SHA-256 of subject, text and HTML before the tenant-document change.
+        assert_eq!(
+            hex::encode(Sha256::digest(
+                format!("{subject}\u{0}{body}\u{0}{html}").as_bytes()
+            )),
+            "e772a0e715d0307bfedf0ebe037aa36b12c39188228f48b0065b428c6c16409f"
+        );
+        let contoh = crate::utils::branded_email::Brand::from_record(&serde_json::json!({
+            "name": "Contoh", "brand": {"displayName": "Yayasan Contoh", "logoUrl": "https://api.twsi.school/api/v1/sis-service/tenant-logos/TENANT-002/ab.png"}
+        }))
+        .unwrap();
+        let html =
+            crate::utils::branded_email::branded_html(&contoh, &body, "https://school.test/");
+        for other in ["IIEC", "iiec", "IISS", "IIHS", "International Islamic"] {
+            assert!(
+                !subject.contains(other) && !body.contains(other) && !html.contains(other),
+                "{other}"
+            );
+        }
+        assert!(
+            html.contains("Contoh School · Admissions")
+                && html.contains("tenant-logos/TENANT-002/ab.png")
+        );
+    }
 }

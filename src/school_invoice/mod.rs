@@ -156,7 +156,13 @@ async fn pdf(
     let inv = repository::parent(graph(&s)?, &a, &id)
         .await
         .map_err(owner_error)?;
-    let bytes = documents::render(&inv, kind == "receipt.pdf")
+    let brand = crate::services::payment_document::DocumentBrand::of(
+        &inv.snapshot.tenant_id,
+        &inv.snapshot.school_id,
+    )
+    .await
+    .map_err(|_| failure(StatusCode::SERVICE_UNAVAILABLE))?;
+    let bytes = documents::render(&inv, kind == "receipt.pdf", &brand)
         .map_err(|_| failure(StatusCode::CONFLICT))?;
     if !auth::live(a.expires) {
         return Err(failure(StatusCode::UNAUTHORIZED));

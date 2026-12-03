@@ -5,7 +5,7 @@
 //! an allow-list that limits a silo or a staged rollout to the tenants it names.
 use axum::http::{HeaderMap, StatusCode};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Tenant of records and Staff Directory members saved before ADR 0029 (the
@@ -49,6 +49,7 @@ struct Entry {
 pub struct School {
     pub id: String,
     pub code: String,
+    pub name: String,
 }
 
 impl School {
@@ -104,6 +105,32 @@ pub struct Tenancy {
     allow: Option<Vec<String>>,
     source: Source,
     cache: Mutex<HashMap<String, (Instant, Option<Entry>)>>,
+    /// Logo bytes by SIS path; a logo URL is immutable, so a hit never expires. A miss is retried after `TTL`.
+    logos: Mutex<LogoCache>,
+}
+
+type LogoCache = HashMap<String, (Instant, Option<Arc<Vec<u8>>>)>;
+
+/// SIS answers logos re-encoded to at most 1 MiB (sis-services `docs/TENANT_REGISTRY.md`).
+const LOGO_MAX_BYTES: usize = 1 << 20;
+const LOGO_CACHE_ENTRIES: usize = 256;
+
+/// The SIS path of a tenant's uploaded logo: `https://<any host>/api/v1/sis-service/tenant-logos/{tenant}/{id}.png`.
+/// Only the path is kept; the bytes are read from the registry origin, never from the host in the URL, and only
+/// for the tenant's own folder.
+pub fn logo_path(tenant: &str, url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let (_host, path) = rest.split_once('/')?;
+    let file = path
+        .strip_prefix("api/v1/sis-service/tenant-logos/")?
+        .strip_prefix(tenant)?
+        .strip_prefix('/')?
+        .strip_suffix(".png")?;
+    let tenant_ok = tenant
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    (tenant_ok && (1..=64).contains(&file.len()) && file.chars().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| format!("/api/v1/sis-service/tenant-logos/{tenant}/{file}.png"))
 }
 
 static CURRENT: std::sync::OnceLock<Tenancy> = std::sync::OnceLock::new();
@@ -133,6 +160,7 @@ pub fn current() -> &'static Tenancy {
                 allow: None,
                 source: Source::Off,
                 cache: Mutex::default(),
+                logos: Mutex::default(),
             }
         }
     })
@@ -198,6 +226,7 @@ impl Tenancy {
             allow,
             source,
             cache: Mutex::default(),
+            logos: Mutex::default(),
         }
     }
 
@@ -218,6 +247,7 @@ impl Tenancy {
                     .collect(),
             ),
             cache: Mutex::default(),
+            logos: Mutex::default(),
         }
     }
 
@@ -374,6 +404,7 @@ impl Tenancy {
                 Some(School {
                     id: s["schoolId"].as_str()?.to_string(),
                     code: s["code"].as_str().unwrap_or_default().to_string(),
+                    name: s["name"].as_str().unwrap_or_default().trim().to_string(),
                 })
             })
             .collect())
@@ -386,6 +417,67 @@ impl Tenancy {
             .await?
             .into_iter()
             .find(|s| s.matches(value)))
+    }
+
+    /// The PNG of a tenant's uploaded logo (`logo_path`), read from the registry origin with a timeout and a size
+    /// cap. `None` for any other URL, without a registry, or when SIS does not answer a PNG.
+    pub async fn logo(&self, tenant: &str, url: &str) -> Option<Arc<Vec<u8>>> {
+        let path = logo_path(tenant, url)?;
+        let Source::Registry { base, http, .. } = &self.source else {
+            return None;
+        };
+        if let Some((at, hit)) = self
+            .logos
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path)
+        {
+            if hit.is_some() || at.elapsed() < TTL {
+                return hit.clone();
+            }
+        }
+        let target = format!("{base}{path}");
+        let fetched = async {
+            let mut response = http
+                .get(&target)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .ok()?;
+            // The shared client follows redirects; a logo must come from the registry origin itself.
+            let png = response.status() == reqwest::StatusCode::OK
+                && response.url().as_str() == target
+                && response
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .is_some_and(|v| v.as_bytes().starts_with(b"image/png"));
+            if !png || response.content_length().unwrap_or(0) > LOGO_MAX_BYTES as u64 {
+                return None;
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if bytes.len() + chunk.len() > LOGO_MAX_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            bytes
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+                .then(|| Arc::new(bytes))
+        }
+        .await;
+        if fetched.is_none() {
+            tracing::warn!(
+                tenant,
+                "tenant logo unavailable; documents render without it"
+            );
+        }
+        let mut logos = self.logos.lock().unwrap_or_else(|e| e.into_inner());
+        if logos.len() >= LOGO_CACHE_ENTRIES {
+            logos.clear();
+        }
+        logos.insert(path, (Instant::now(), fetched.clone()));
+        fetched
     }
 
     /// Tenant of the request host; `None` when no host or an unknown one.
@@ -474,12 +566,102 @@ pub async fn worker_tenants(graph: &neo4rs::Graph) -> Vec<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn logo_path_keeps_only_the_tenants_own_sis_logo() {
+        let ok = "https://api-staging.twsi.school/api/v1/sis-service/tenant-logos/TENANT-002/0123abcdef.png";
+        assert_eq!(
+            logo_path("TENANT-002", ok).as_deref(),
+            Some("/api/v1/sis-service/tenant-logos/TENANT-002/0123abcdef.png")
+        );
+        for bad in [
+            "http://api-staging.twsi.school/api/v1/sis-service/tenant-logos/TENANT-002/0123abcdef.png",
+            "https://api-staging.twsi.school/api/v1/sis-service/tenant-logos/TENANT-001/0123abcdef.png",
+            "https://api-staging.twsi.school/api/v1/sis-service/tenant-logos/TENANT-002/../x.png",
+            "https://api-staging.twsi.school/api/v1/sis-service/tenant-logos/TENANT-002/a.png?x=1",
+            "https://api-staging.twsi.school/api/v1/sis-service/tenant-logos/TENANT-002/a.svg",
+            "https://api-staging.twsi.school/other/tenant-logos/TENANT-002/a.png",
+            "https://cdn.contoh.id/logo.png",
+            "/brand/iiec-logo.png",
+            "//evil.test/api/v1/sis-service/tenant-logos/TENANT-002/a.png",
+        ] {
+            assert_eq!(logo_path("TENANT-002", bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn logo_is_read_from_the_registry_origin_with_a_cap_and_cached() {
+        use axum::{http::header, response::IntoResponse, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        let png = |body: Vec<u8>| ([(header::CONTENT_TYPE, "image/png")], body).into_response();
+        let app = Router::new()
+            .route(
+                "/api/v1/sis-service/tenant-logos/T2/ok.png",
+                get(move || async move {
+                    HITS.fetch_add(1, Ordering::SeqCst);
+                    png(b"\x89PNG\r\n\x1a\nrest".to_vec())
+                }),
+            )
+            .route(
+                "/api/v1/sis-service/tenant-logos/T2/big.png",
+                get(move || async move {
+                    png([b"\x89PNG\r\n\x1a\n".to_vec(), vec![0; LOGO_MAX_BYTES]].concat())
+                }),
+            )
+            .route(
+                "/api/v1/sis-service/tenant-logos/T2/html.png",
+                get(|| async { "<svg/>" }),
+            )
+            .route(
+                "/api/v1/sis-service/tenant-logos/T2/moved.png",
+                get(|| async {
+                    axum::response::Redirect::temporary(
+                        "/api/v1/sis-service/tenant-logos/T2/ok.png",
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let t = Tenancy {
+            allow: None,
+            source: Source::Registry {
+                base,
+                token: "t".into(),
+                http: reqwest::Client::new(),
+            },
+            cache: Mutex::default(),
+            logos: Mutex::default(),
+        };
+        let url = |file: &str| {
+            format!("https://elsewhere.test/api/v1/sis-service/tenant-logos/T2/{file}.png")
+        };
+        assert!(t
+            .logo("T2", &url("ok"))
+            .await
+            .unwrap()
+            .starts_with(b"\x89PNG"));
+        assert!(t.logo("T2", &url("ok")).await.is_some());
+        assert_eq!(HITS.load(Ordering::SeqCst), 1);
+        for refused in ["big", "html", "moved", "missing"] {
+            assert!(t.logo("T2", &url(refused)).await.is_none(), "{refused}");
+        }
+        assert!(t.logo("T3", &url("ok")).await.is_none());
+    }
+
     #[tokio::test]
     async fn invoice_school_resolves_from_the_registry() {
         let t = current();
         let iiss = t.school(LEGACY_TENANT_ID, "IISS").await.unwrap().unwrap();
         assert_eq!(iiss.id, "SCH-IISS");
-        assert_eq!(t.school(LEGACY_TENANT_ID, "sch-iihs").await.unwrap().unwrap().id, "SCH-IIHS");
+        assert_eq!(
+            t.school(LEGACY_TENANT_ID, "sch-iihs")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "SCH-IIHS"
+        );
         assert_eq!(t.school(LEGACY_TENANT_ID, "").await.unwrap(), None);
         assert_eq!(t.school(LEGACY_TENANT_ID, "IIBS").await.unwrap(), None);
         assert_eq!(t.record("TENANT-B").await.unwrap()["name"], "TENANT-B");
@@ -620,6 +802,7 @@ mod tests {
             allow: allow.and_then(allow_list),
             source: Source::Off,
             cache: Mutex::default(),
+            logos: Mutex::default(),
         };
         let any = headers(&[("host", "parent.a.test")]);
         assert_eq!(
@@ -674,6 +857,7 @@ mod tests {
                 http: reqwest::Client::new(),
             },
             cache: Mutex::default(),
+            logos: Mutex::default(),
         };
         let b = headers(&[("host", "parent.b.test")]);
         assert_eq!(t.for_public(&b).await, Ok("TENANT-002".into()));

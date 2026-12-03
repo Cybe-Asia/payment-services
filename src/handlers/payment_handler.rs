@@ -20,7 +20,7 @@ use crate::dto::webhook::XenditInvoiceWebhook;
 use crate::repositories::payment_repository::CreateProofInput;
 use crate::repositories::payment_settings_repository::UpdatePaymentSettings;
 use crate::services::payment_document::{
-    is_document_available, render_payment_document, PaymentDocumentKind,
+    is_document_available, render_payment_document, DocumentBrand, PaymentDocumentKind,
 };
 use crate::services::payment_service::{self, PaymentContext, ReviewManualPaymentRequest};
 use crate::utils::auth;
@@ -1188,7 +1188,14 @@ async fn download_payment_document(
         .into_response();
     }
 
-    let bytes = render_payment_document(&context, kind);
+    let brand = match DocumentBrand::of(&parent.tenant, &context.school_code).await {
+        Ok(brand) => brand,
+        Err(error) => {
+            let (status, message) = error.into();
+            return fail(status, &message).into_response();
+        }
+    };
+    let bytes = render_payment_document(&context, kind, &brand);
     let prefix = match kind {
         PaymentDocumentKind::Invoice => "invoice",
         PaymentDocumentKind::Receipt => "receipt",

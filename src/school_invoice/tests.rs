@@ -191,8 +191,14 @@ async fn current_family_scope_issuance_cas_and_separate_settlement() {
         .await,
         Err(repo::Error::Denied)
     ));
-    assert!(super::documents::render(&inv, true).is_err());
-    assert!(super::documents::render(&inv, false)
+    let brand = crate::services::payment_document::DocumentBrand::of(
+        &inv.snapshot.tenant_id,
+        &inv.snapshot.school_id,
+    )
+    .await
+    .unwrap();
+    assert!(super::documents::render(&inv, true, &brand).is_err());
+    assert!(super::documents::render(&inv, false, &brand)
         .unwrap()
         .starts_with(b"%PDF-"));
     assert_eq!(repo::list_parent(&g, &parent).await.unwrap().len(), 1);
@@ -471,7 +477,7 @@ async fn current_family_scope_issuance_cas_and_separate_settlement() {
         repo::record_proof(&g, &parent, &paid, &p, "not-stored-after-paid").await,
         Err(repo::Error::Conflict)
     ));
-    assert!(super::documents::render(&paid, true)
+    assert!(super::documents::render(&paid, true, &brand)
         .unwrap()
         .starts_with(b"%PDF-"));
     let mut result=g.execute(query("MATCH(s:Student {studentId:$student}),(l:Lead {lead_id:$lead}) OPTIONAL MATCH(settlement:SchoolInvoiceSettlement {invoice_id:$invoice}) WITH s,l,count(settlement) AS settlements OPTIONAL MATCH(a:SchoolInvoiceAudit {invoice_id:$invoice,action:'issued'}) RETURN s.applicantStatus AS student_status,l.status AS lead_status,settlements,count(a) AS issuance_count").param("student",student).param("lead",format!("LEAD-{mark}")).param("invoice",inv.snapshot.id.clone())).await.unwrap();

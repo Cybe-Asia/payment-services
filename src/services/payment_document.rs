@@ -4,10 +4,237 @@ use serde::Deserialize;
 use crate::repositories::payment_repository::PaymentDocumentContext;
 
 const PAGE_HEIGHT: f32 = 842.0;
-const CONTACT_PHONE: &str = "+62 811 8888 3533";
-const CONTACT_EMAIL: &str = "twsi-indonesia-jaya@theworldscholars.com";
-const CONTACT_ADDRESS_1: &str = "Arkadia Green Park, Tower B-C, 5th Floor";
-const CONTACT_ADDRESS_2: &str = "Jl. Let. Jend. TB Simatupang Kav. 88, Jakarta 12520";
+/// TENANT-001's payer contact as its approved stationery prints it.
+/// shortcut: literal until the registry carries `brand.contact`; then TENANT-001 reads it like any tenant.
+const TENANT_001_CONTACT: [&str; 4] = [
+    "+62 811 8888 3533",
+    "twsi-indonesia-jaya@theworldscholars.com",
+    "Arkadia Green Park, Tower B-C, 5th Floor",
+    "Jl. Let. Jend. TB Simatupang Kav. 88, Jakarta 12520",
+];
+
+/// Who issues a payment document (ADR 0029): the payment's tenant and school as the SIS registry lists them.
+/// TENANT-001 keeps its approved IISS/IIHS stationery and IIEC header byte for byte; every other tenant gets the
+/// generated layout with its own name, school, colour, logo and contact.
+#[derive(Clone, Debug)]
+pub struct DocumentBrand {
+    tenant_001: bool,
+    /// School code (badge and heading), else the tenant name.
+    code: String,
+    /// School name, else the tenant display name.
+    name: String,
+    /// Tenant name in the foundation badge when there is no logo.
+    tenant: String,
+    accent: Color,
+    logo: Option<Logo>,
+    contact: Vec<String>,
+}
+
+impl DocumentBrand {
+    /// The brand of `tenant` for a document about `school` (school id or code).
+    pub async fn of(
+        tenant: &str,
+        school: &str,
+    ) -> Result<Self, crate::utils::tenancy::TenantError> {
+        use crate::utils::tenancy::{self, LEGACY_TENANT_ID};
+        if tenant == LEGACY_TENANT_ID {
+            return Ok(Self::tenant_001());
+        }
+        let registry = tenancy::current();
+        let record = registry.record(tenant).await?;
+        let school = registry.school(tenant, school).await?;
+        let logo = match record["brand"]["logoUrl"].as_str() {
+            Some(url) => registry.logo(tenant, url).await,
+            None => None,
+        };
+        Ok(Self::from_record(
+            &record,
+            school,
+            logo.as_deref().map(Vec::as_slice),
+        ))
+    }
+
+    fn tenant_001() -> Self {
+        Self {
+            tenant_001: true,
+            code: String::new(),
+            name: String::new(),
+            tenant: String::new(),
+            accent: Color(0.0, 0.0, 0.0),
+            logo: None,
+            contact: Vec::new(),
+        }
+    }
+
+    fn from_record(
+        record: &serde_json::Value,
+        school: Option<crate::utils::tenancy::School>,
+        logo_png: Option<&[u8]>,
+    ) -> Self {
+        let text = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && v.chars().count() <= 120)
+                .map(str::to_string)
+        };
+        let tenant = text(&record["name"]).unwrap_or_default();
+        let display = text(&record["brand"]["displayName"]).unwrap_or_else(|| tenant.clone());
+        let (code, name) = match school {
+            Some(s) if !s.name.is_empty() => (
+                if s.code.is_empty() {
+                    tenant.clone()
+                } else {
+                    s.code
+                },
+                s.name,
+            ),
+            _ => (tenant.clone(), display),
+        };
+        let contact = &record["brand"]["contact"];
+        let contact = [&contact["phone"], &contact["email"]]
+            .into_iter()
+            .chain(
+                contact["addressLines"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(2),
+            )
+            .filter_map(text)
+            .collect();
+        Self {
+            tenant_001: false,
+            code,
+            name,
+            tenant,
+            accent: record["brand"]["primaryColor"]
+                .as_str()
+                .and_then(hex_color)
+                .unwrap_or(Color(0.086, 0.153, 0.231)),
+            logo: logo_png.and_then(decode_png),
+            contact,
+        }
+    }
+}
+
+fn hex_color(value: &str) -> Option<Color> {
+    let hex = value.strip_prefix('#').filter(|h| h.len() == 6)?;
+    let channel = |i: usize| {
+        u8::from_str_radix(hex.get(i..i + 2)?, 16)
+            .ok()
+            .map(|v| v as f32 / 255.0)
+    };
+    Some(Color(channel(0)?, channel(2)?, channel(4)?))
+}
+
+/// A decoded logo: RGB samples and, for RGBA PNGs, the alpha channel as a soft mask.
+#[derive(Clone, Debug)]
+struct Logo {
+    width: u32,
+    height: u32,
+    rgb: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+}
+
+/// 8-bit, non-interlaced RGB or RGBA PNG (what SIS writes); anything else is no logo.
+fn decode_png(png: &[u8]) -> Option<Logo> {
+    use std::io::Read;
+    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n".as_slice())?;
+    let (mut width, mut height, mut channels) = (0usize, 0usize, 0usize);
+    let mut idat = Vec::new();
+    while rest.len() >= 12 {
+        let length = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+        let kind = &rest[4..8];
+        let data = rest.get(8..8 + length)?;
+        match kind {
+            b"IHDR" if data.len() == 13 => {
+                width = u32::from_be_bytes(data[..4].try_into().ok()?) as usize;
+                height = u32::from_be_bytes(data[4..8].try_into().ok()?) as usize;
+                channels = match (data[8], data[9], data[12]) {
+                    (8, 2, 0) => 3,
+                    (8, 6, 0) => 4,
+                    _ => return None,
+                };
+            }
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        rest = rest.get(12 + length..)?;
+    }
+    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
+        return None;
+    }
+    let stride = width * channels;
+    let expected = (stride + 1) * height;
+    let mut raw = Vec::with_capacity(expected);
+    flate2::read::ZlibDecoder::new(idat.as_slice())
+        .take(expected as u64 + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() != expected {
+        return None;
+    }
+    let mut pixels = vec![0u8; stride * height];
+    for y in 0..height {
+        let filter = raw[y * (stride + 1)];
+        let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        for x in 0..stride {
+            let a = if x >= channels {
+                pixels[y * stride + x - channels]
+            } else {
+                0
+            };
+            let b = if y > 0 {
+                pixels[(y - 1) * stride + x]
+            } else {
+                0
+            };
+            let c = if x >= channels && y > 0 {
+                pixels[(y - 1) * stride + x - channels]
+            } else {
+                0
+            };
+            let predictor = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((a as u16 + b as u16) / 2) as u8,
+                4 => {
+                    let p = a as i16 + b as i16 - c as i16;
+                    let (pa, pb, pc) = (
+                        (p - a as i16).abs(),
+                        (p - b as i16).abs(),
+                        (p - c as i16).abs(),
+                    );
+                    if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    }
+                }
+                _ => return None,
+            };
+            pixels[y * stride + x] = line[x].wrapping_add(predictor);
+        }
+    }
+    let (rgb, alpha) = if channels == 4 {
+        let rgb = pixels.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let alpha = pixels.chunks(4).map(|p| p[3]).collect();
+        (rgb, Some(alpha))
+    } else {
+        (pixels, None)
+    };
+    Some(Logo {
+        width: width as u32,
+        height: height as u32,
+        rgb,
+        alpha,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaymentDocumentKind {
@@ -27,7 +254,7 @@ struct LineItem {
     amount: i64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Color(f32, f32, f32);
 
 struct Canvas {
@@ -115,27 +342,50 @@ impl Canvas {
 pub fn render_payment_document(
     context: &PaymentDocumentContext,
     kind: PaymentDocumentKind,
+    brand: &DocumentBrand,
 ) -> Vec<u8> {
     let hydrated = hydrate_offer_items(context);
     let context = &hydrated;
     let details = vec![];
-    let school = school_brand(&context.school_code);
     let mut canvas = Canvas::new();
+    if !brand.tenant_001 {
+        draw_tenant_header(&mut canvas, brand);
+        let contact: Vec<&str> = brand.contact.iter().map(String::as_str).collect();
+        match kind {
+            PaymentDocumentKind::Invoice => {
+                draw_invoice(&mut canvas, context, brand.accent, &contact)
+            }
+            PaymentDocumentKind::Receipt => {
+                draw_receipt(&mut canvas, context, brand.accent, &contact)
+            }
+        }
+        return build_pdf(
+            canvas.commands.as_bytes(),
+            None,
+            brand.logo.as_ref(),
+            &details,
+        );
+    }
+    let school = school_brand(&context.school_code);
     if let Some(background) = template_background(&context.school_code, kind) {
         match kind {
             PaymentDocumentKind::Invoice => draw_template_invoice(&mut canvas, context),
             PaymentDocumentKind::Receipt => draw_template_receipt(&mut canvas, context),
         }
-        build_pdf(canvas.commands.as_bytes(), Some(background), &details)
+        build_pdf(canvas.commands.as_bytes(), Some(background), None, &details)
     } else {
         // IIBS has no approved Canva sample yet, so retain the neutral generated
         // layout instead of displaying another school's logo and stationery.
         draw_brand_header(&mut canvas, school);
         match kind {
-            PaymentDocumentKind::Invoice => draw_invoice(&mut canvas, context, school),
-            PaymentDocumentKind::Receipt => draw_receipt(&mut canvas, context, school),
+            PaymentDocumentKind::Invoice => {
+                draw_invoice(&mut canvas, context, school.accent, &TENANT_001_CONTACT)
+            }
+            PaymentDocumentKind::Receipt => {
+                draw_receipt(&mut canvas, context, school.accent, &TENANT_001_CONTACT)
+            }
         }
-        build_pdf(canvas.commands.as_bytes(), None, &details)
+        build_pdf(canvas.commands.as_bytes(), None, None, &details)
     }
 }
 
@@ -493,7 +743,50 @@ fn draw_brand_header(canvas: &mut Canvas, school: SchoolBrand) {
     canvas.text(517.0, 66.0, 11.0, true, ink, "IIEC");
 }
 
-fn draw_invoice(canvas: &mut Canvas, context: &PaymentDocumentContext, school: SchoolBrand) {
+/// The generated header with the tenant's school badge (left) and foundation logo or name (right).
+fn draw_tenant_header(canvas: &mut Canvas, brand: &DocumentBrand) {
+    let ink = Color(0.08, 0.09, 0.10);
+    let white = Color(1.0, 1.0, 1.0);
+    let badge = |canvas: &mut Canvas,
+                 cx: f32,
+                 baseline: f32,
+                 width: f32,
+                 size: f32,
+                 color: Color,
+                 text: &str| {
+        let text = fit(text, 12);
+        let size = size.min(width / estimated_text_width(&text, 1.0, true).max(1.0));
+        let x = cx - estimated_text_width(&text, size, true) / 2.0;
+        canvas.text(x, baseline, size, true, color, &text);
+    };
+    canvas.circle(66.0, 64.0, 31.0, brand.accent);
+    badge(canvas, 66.0, 69.0, 50.0, 13.0, white, &brand.code);
+    canvas.text(110.0, 56.0, 27.0, true, ink, &fit(&brand.code, 22));
+    canvas.text(111.0, 76.0, 10.5, true, ink, &fit(&brand.name, 64));
+    match &brand.logo {
+        Some(logo) => {
+            // Fit the logo in a 56 pt square where the foundation badge sits.
+            let scale = 56.0 / logo.width.max(logo.height) as f32;
+            let (w, h) = (logo.width as f32 * scale, logo.height as f32 * scale);
+            canvas.commands.push_str(&format!(
+                "q {w:.2} 0 0 {h:.2} {:.2} {:.2} cm /Logo Do Q\n",
+                532.0 - w / 2.0,
+                PAGE_HEIGHT - 62.0 - h / 2.0
+            ));
+        }
+        None => {
+            canvas.circle(532.0, 62.0, 27.0, Color(0.78, 0.76, 0.72));
+            badge(canvas, 532.0, 66.0, 44.0, 11.0, ink, &brand.tenant);
+        }
+    }
+}
+
+fn draw_invoice(
+    canvas: &mut Canvas,
+    context: &PaymentDocumentContext,
+    accent: Color,
+    contact: &[&str],
+) {
     let ink = Color(0.12, 0.12, 0.13);
     let muted = Color(0.30, 0.31, 0.32);
     canvas.text(58.0, 132.0, 9.5, true, ink, "Invoice to:");
@@ -529,7 +822,7 @@ fn draw_invoice(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
         ink,
         &format!("Date: {}", format_date(context.created_at.as_deref())),
     );
-    canvas.rect(360.0, 146.0, 235.0, 78.0, school.accent);
+    canvas.rect(360.0, 146.0, 235.0, 78.0, accent);
     canvas.text(378.0, 184.0, 32.0, false, Color(1.0, 1.0, 1.0), "INVOICE");
     canvas.text(
         378.0,
@@ -542,7 +835,7 @@ fn draw_invoice(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
 
     let items = invoice_line_items(context);
     let table_top = 258.0;
-    canvas.rect(0.0, table_top, 595.0, 32.0, school.accent);
+    canvas.rect(0.0, table_top, 595.0, 32.0, accent);
     canvas.text(
         62.0,
         table_top + 21.0,
@@ -615,7 +908,7 @@ fn draw_invoice(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
         row_top += 28.0;
     }
     canvas.line(60.0, row_top + 3.0, 535.0, row_top + 3.0, 1.2, ink);
-    canvas.rect(375.0, row_top + 22.0, 160.0, 36.0, school.accent);
+    canvas.rect(375.0, row_top + 22.0, 160.0, 36.0, accent);
     canvas.text(
         390.0,
         row_top + 46.0,
@@ -630,11 +923,16 @@ fn draw_invoice(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
 
     let footer_top = (row_top + 90.0).min(655.0);
     draw_payment_method(canvas, context, footer_top, ink, muted);
-    draw_contact(canvas, 58.0, footer_top + 76.0, ink, muted);
-    canvas.rect(0.0, 818.0, 595.0, 24.0, school.accent);
+    draw_contact(canvas, 58.0, footer_top + 76.0, ink, muted, contact);
+    canvas.rect(0.0, 818.0, 595.0, 24.0, accent);
 }
 
-fn draw_receipt(canvas: &mut Canvas, context: &PaymentDocumentContext, school: SchoolBrand) {
+fn draw_receipt(
+    canvas: &mut Canvas,
+    context: &PaymentDocumentContext,
+    accent: Color,
+    contact: &[&str],
+) {
     let ink = Color(0.12, 0.12, 0.13);
     let muted = Color(0.30, 0.31, 0.32);
     canvas.text(48.0, 124.0, 9.5, true, ink, "Received from:");
@@ -653,7 +951,7 @@ fn draw_receipt(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
         ink,
         &format!("Date: {}", format_date(context.payment.paid_at.as_deref())),
     );
-    canvas.rect(322.0, 138.0, 273.0, 78.0, school.accent);
+    canvas.rect(322.0, 138.0, 273.0, 78.0, accent);
     canvas.text(
         340.0,
         177.0,
@@ -677,7 +975,7 @@ fn draw_receipt(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
         &format!("Receipt No: {}", fit(receipt_number, 35)),
     );
 
-    canvas.rect(0.0, 247.0, 595.0, 30.0, school.accent);
+    canvas.rect(0.0, 247.0, 595.0, 30.0, accent);
     canvas.text(445.0, 267.0, 10.0, true, Color(1.0, 1.0, 1.0), "AMOUNT");
     canvas.rect(0.0, 277.0, 595.0, 34.0, Color(0.96, 0.96, 0.95));
     let received = context
@@ -688,7 +986,7 @@ fn draw_receipt(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
         .unwrap_or(context.payment.amount);
     canvas.text(466.0, 299.0, 9.5, true, ink, &format_money(received));
     canvas.line(60.0, 312.0, 535.0, 312.0, 1.2, ink);
-    canvas.rect(293.0, 333.0, 242.0, 38.0, school.accent);
+    canvas.rect(293.0, 333.0, 242.0, 38.0, accent);
     canvas.text(
         307.0,
         358.0,
@@ -773,10 +1071,10 @@ fn draw_receipt(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
         Color(0.86, 0.10, 0.34),
         "PAID IN FULL",
     );
-    canvas.text(420.0, 552.0, 8.0, true, school.accent, "DIGITALLY ISSUED");
+    canvas.text(420.0, 552.0, 8.0, true, accent, "DIGITALLY ISSUED");
     canvas.text(454.0, 570.0, 9.0, false, muted, "Finance");
 
-    draw_contact(canvas, 52.0, 636.0, ink, muted);
+    draw_contact(canvas, 52.0, 636.0, ink, muted, contact);
     canvas.text(
         350.0,
         656.0,
@@ -793,7 +1091,7 @@ fn draw_receipt(canvas: &mut Canvas, context: &PaymentDocumentContext, school: S
         muted,
         &format!("Payment ID: {}", context.payment.payment_id),
     );
-    canvas.rect(0.0, 818.0, 595.0, 24.0, school.accent);
+    canvas.rect(0.0, 818.0, 595.0, 24.0, accent);
 }
 
 fn draw_payment_method(
@@ -844,12 +1142,22 @@ fn draw_payment_method(
     }
 }
 
-fn draw_contact(canvas: &mut Canvas, x: f32, top: f32, ink: Color, muted: Color) {
+/// "Contact Us" and up to four lines; nothing when the tenant has no payer contact.
+fn draw_contact(canvas: &mut Canvas, x: f32, top: f32, ink: Color, muted: Color, lines: &[&str]) {
+    if lines.is_empty() {
+        return;
+    }
     canvas.text(x, top, 12.0, true, ink, "Contact Us");
-    canvas.text(x, top + 20.0, 9.0, false, muted, CONTACT_PHONE);
-    canvas.text(x, top + 36.0, 9.0, false, muted, CONTACT_EMAIL);
-    canvas.text(x, top + 52.0, 9.0, false, muted, CONTACT_ADDRESS_1);
-    canvas.text(x, top + 68.0, 9.0, false, muted, CONTACT_ADDRESS_2);
+    for (index, line) in lines.iter().take(4).enumerate() {
+        canvas.text(
+            x,
+            top + 20.0 + 16.0 * index as f32,
+            9.0,
+            false,
+            muted,
+            &fit(line, 60),
+        );
+    }
 }
 
 /// Only render the full commitment as payable when this payment covers it in full.
@@ -1114,17 +1422,33 @@ fn escape_pdf_text(value: &str) -> String {
     output
 }
 
-fn build_pdf(stream: &[u8], background: Option<TemplateBackground>, details: &[String]) -> Vec<u8> {
+fn build_pdf(
+    stream: &[u8],
+    background: Option<TemplateBackground>,
+    logo: Option<&Logo>,
+    details: &[String],
+) -> Vec<u8> {
     let mut content = Vec::new();
     if background.is_some() {
         content.extend_from_slice(b"q 595 0 0 842 0 0 cm /Bg Do Q\n");
     }
     content.extend_from_slice(stream);
 
-    let resources = if background.is_some() {
-        "/Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Bg 7 0 R >> >>"
+    let logo_id = 7 + usize::from(background.is_some());
+    let mut xobjects = Vec::new();
+    if background.is_some() {
+        xobjects.push("/Bg 7 0 R".to_string());
+    }
+    if logo.is_some() {
+        xobjects.push(format!("/Logo {logo_id} 0 R"));
+    }
+    let resources = if xobjects.is_empty() {
+        "/Resources << /Font << /F1 5 0 R /F2 6 0 R >> >>".to_string()
     } else {
-        "/Resources << /Font << /F1 5 0 R /F2 6 0 R >> >>"
+        format!(
+            "/Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << {} >> >>",
+            xobjects.join(" ")
+        )
     };
     let mut objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -1159,6 +1483,33 @@ fn build_pdf(stream: &[u8], background: Option<TemplateBackground>, details: &[S
             ]
             .concat(),
         );
+    }
+    if let Some(logo) = logo {
+        let image = |colour: &str, samples: &[u8], mask: &str| {
+            use std::io::Write;
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            let _ = encoder.write_all(samples);
+            let data = encoder.finish().unwrap_or_default();
+            [
+                format!(
+                    "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{colour} /BitsPerComponent 8{mask} /Filter /FlateDecode /Length {} >>\nstream\n",
+                    logo.width, logo.height, data.len()
+                )
+                .as_bytes(),
+                data.as_slice(),
+                b"\nendstream",
+            ]
+            .concat()
+        };
+        let mask = match logo.alpha {
+            Some(_) => format!(" /SMask {} 0 R", logo_id + 1),
+            None => String::new(),
+        };
+        objects.push(image("DeviceRGB", &logo.rgb, &mask));
+        if let Some(alpha) = &logo.alpha {
+            objects.push(image("DeviceGray", alpha, ""));
+        }
     }
     let mut kids = String::from("3 0 R");
     for detail in details {
@@ -1204,11 +1555,11 @@ fn build_pdf(stream: &[u8], background: Option<TemplateBackground>, details: &[S
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests_support {
     use super::*;
     use crate::models::payment::Payment;
 
-    fn context(school: &str, status: &str) -> PaymentDocumentContext {
+    pub fn context(school: &str, status: &str) -> PaymentDocumentContext {
         PaymentDocumentContext {
             pricing_snapshot_json: None,
             payment: Payment {
@@ -1255,6 +1606,227 @@ mod tests {
             created_at: Some("2026-09-12T02:00:00Z".into()),
         }
     }
+}
+#[cfg(test)]
+mod tests {
+    use super::tests_support::context;
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn tenant_001() -> DocumentBrand {
+        DocumentBrand::tenant_001()
+    }
+
+    /// Yayasan Contoh: a second tenant whose school codes collide with TENANT-001's (as `tenancy`'s test registry
+    /// does), with its own colour, logo and contact.
+    fn contoh(logo: bool) -> DocumentBrand {
+        let record = serde_json::json!({"tenantId":"TENANT-002","name":"Contoh","status":"active",
+            "brand":{"displayName":"Yayasan Contoh","primaryColor":"#1e5ea0",
+                     "contact":{"phone":"+62 21 555 0101","email":"keuangan@contoh.example.id",
+                                "addressLines":["Jl. Contoh No. 1","Bandung 40111"]}},
+            "schools":[{"schoolId":"SCH-YCS","name":"Sekolah Menengah Contoh","code":"YCS","status":"active"}]});
+        let school = crate::utils::tenancy::School {
+            id: "SCH-YCS".into(),
+            code: "YCS".into(),
+            name: "Sekolah Menengah Contoh".into(),
+        };
+        let png = include_bytes!("../../tests/fixtures/tenant-logo.png");
+        DocumentBrand::from_record(&record, Some(school), logo.then_some(png.as_slice()))
+    }
+
+    #[test]
+    fn tenant_001_documents_are_unchanged() {
+        // SHA-256 of the PDFs the pre-ADR 0029 renderer produced for these inputs (Canva IISS/IIHS, generated
+        // IIBS, and the IISS fallback for an unknown or empty school code).
+        let golden = [
+            (
+                "SCH-IISS",
+                "034e59310ec19583a3996eaf6bb237d18cc7a093ff828eccfa139f7ecd7e0bab",
+                "eccaf13fa42a15837b5ddd3f5fbf8a8d73f11ae21879ddf932f4210732d299f3",
+            ),
+            (
+                "SCH-IIHS",
+                "87bc6336f88cd1cee54206b5de13f4aa4468540d6b97533192633bb9ac81b74f",
+                "5aa7b151a91c4549785ddd01648b59efbec1e84a5395b81e326f9cc774d8c0a6",
+            ),
+            (
+                "IIBS",
+                "e85366fbcb2693e20aba9dc7534ccd3167bfa437498293aee237eb60b3872d08",
+                "d72cd8259abeb35bfbca0d401504465b16523d274bdb4d4385fcd7d2e8e59645",
+            ),
+            (
+                "SCH-XYZ",
+                "92a45072ef0742fc97bd0d06f49c4b6cf145b0d53fb1da3d59127677e3b4d408",
+                "c4470bb98c40d755f7261163e3f50f2fa16dd9eaa6cd8c4f9b15d554f3dfd9f2",
+            ),
+            (
+                "",
+                "92a45072ef0742fc97bd0d06f49c4b6cf145b0d53fb1da3d59127677e3b4d408",
+                "c4470bb98c40d755f7261163e3f50f2fa16dd9eaa6cd8c4f9b15d554f3dfd9f2",
+            ),
+        ];
+        for (school, invoice, receipt) in golden {
+            for (status, kind, hash) in [
+                ("pending", PaymentDocumentKind::Invoice, invoice),
+                ("paid", PaymentDocumentKind::Receipt, receipt),
+            ] {
+                let pdf = render_payment_document(&context(school, status), kind, &tenant_001());
+                assert_eq!(hex::encode(Sha256::digest(&pdf)), hash, "{school} {kind:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_001_needs_no_registry_read() {
+        let brand = DocumentBrand::of(crate::utils::tenancy::LEGACY_TENANT_ID, "SCH-IISS")
+            .await
+            .unwrap();
+        assert!(brand.tenant_001);
+    }
+
+    #[test]
+    fn second_tenant_documents_carry_only_its_own_brand() {
+        for logo in [true, false] {
+            let brand = contoh(logo);
+            assert_eq!(brand.logo.is_some(), logo);
+            for school in ["SCH-IISS", "SCH-IIHS", "IIBS", "SCH-YCS"] {
+                for (status, kind) in [
+                    ("pending", PaymentDocumentKind::Invoice),
+                    ("paid", PaymentDocumentKind::Receipt),
+                ] {
+                    let mut c = context(school, status);
+                    c.payment.tenant_id = "TENANT-002".into();
+                    c.payment.bank_account_name = Some("Yayasan Contoh".into());
+                    let pdf = render_payment_document(&c, kind, &brand);
+                    let text = String::from_utf8_lossy(&pdf);
+                    for other in [
+                        "IIEC",
+                        "IISS",
+                        "IIHS",
+                        "IIBS",
+                        "International Islamic",
+                        "theworldscholars",
+                        "Arkadia",
+                        "8888 3533",
+                        "TWSI-",
+                    ] {
+                        // The fixture's manual reference is TWSI-DEMO but documents never print it.
+                        assert!(!text.contains(other), "{other} in {school} {kind:?}");
+                    }
+                    // No Canva stationery (it carries the IIEC and school marks).
+                    assert!(!text.contains("/DCTDecode") && !text.contains("/Bg"));
+                    for own in [
+                        "(YCS) Tj",
+                        "(Sekolah Menengah Contoh) Tj",
+                        "(keuangan@contoh.example.id) Tj",
+                        "(Bandung 40111) Tj",
+                    ] {
+                        assert!(text.contains(own), "{own} missing");
+                    }
+                    assert_eq!(text.contains("/Logo 7 0 R"), logo);
+                    assert_eq!(text.contains("/SMask 8 0 R"), logo);
+                    assert_eq!(text.contains("(Contoh) Tj"), !logo);
+                    // #1e5ea0 accent.
+                    assert!(text.contains("0.118 0.369 0.627 rg"));
+                    if let Some(directory) = std::env::var_os("WRITE_PAYMENT_PDF_FIXTURES") {
+                        if school == "SCH-YCS" {
+                            let suffix = if kind == PaymentDocumentKind::Invoice {
+                                "invoice"
+                            } else {
+                                "receipt"
+                            };
+                            let logo = if logo { "logo" } else { "no-logo" };
+                            std::fs::create_dir_all(&directory).unwrap();
+                            std::fs::write(
+                                std::path::PathBuf::from(&directory)
+                                    .join(format!("contoh-{logo}-{suffix}.pdf")),
+                                &pdf,
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tenant_without_school_or_contact_falls_back_to_its_name() {
+        let brand = DocumentBrand::from_record(
+            &serde_json::json!({"name":"Bare","brand":{"displayName":"Yayasan Bare","primaryColor":"red"}}),
+            None,
+            Some(b"not a png"),
+        );
+        let pdf = render_payment_document(
+            &context("SCH-IISS", "pending"),
+            PaymentDocumentKind::Invoice,
+            &brand,
+        );
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("(Bare) Tj") && text.contains("(Yayasan Bare) Tj"));
+        assert!(
+            !text.contains("Contact Us") && !text.contains("/XObject") && !text.contains("IIEC")
+        );
+        assert!(text.contains("0.086 0.153 0.231 rg"));
+    }
+
+    #[test]
+    fn decodes_the_pngs_sis_writes() {
+        let logo = decode_png(include_bytes!("../../tests/fixtures/tenant-logo.png")).unwrap();
+        assert_eq!((logo.width, logo.height), (200, 160));
+        let alpha = logo.alpha.as_ref().unwrap();
+        let at = |x: usize, y: usize| {
+            let i = y * 200 + x;
+            (
+                logo.rgb[3 * i],
+                logo.rgb[3 * i + 1],
+                logo.rgb[3 * i + 2],
+                alpha[i],
+            )
+        };
+        // Pillow: filters 1, 2 and 4 in this file.
+        assert_eq!(at(100, 60), (242, 183, 5, 255));
+        assert_eq!(at(100, 100), (255, 255, 255, 200));
+        assert_eq!(at(2, 2).3, 0);
+
+        // Filters 0 and 3 on a 2x2 RGB image.
+        use std::io::Write;
+        let rows = [0u8, 10, 20, 30, 40, 50, 60, 3, 5, 5, 5, 25, 30, 35];
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&rows).unwrap();
+        let idat = z.finish().unwrap();
+        let chunk = |kind: &[u8], data: &[u8]| {
+            [&(data.len() as u32).to_be_bytes()[..], kind, data, &[0; 4]].concat()
+        };
+        let png = [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 0]),
+            chunk(b"IDAT", &idat),
+            chunk(b"IEND", &[]),
+        ]
+        .concat();
+        let logo = decode_png(&png).unwrap();
+        // Row 2, filter 3 (average of left and up per channel): 5 + (0 + 10)/2 = 10, 25 + (10 + 40)/2 = 50,
+        // 30 + (15 + 50)/2 = 62.
+        assert_eq!(logo.rgb[6..], [10, 15, 20, 50, 62, 75]);
+        assert!(logo.alpha.is_none());
+        // Interlaced, 16-bit, palette and oversize are refused.
+        for ihdr in [
+            [0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0, 0, 1],
+            [0, 0, 0, 2, 0, 0, 0, 2, 16, 2, 0, 0, 0],
+            [0, 0, 0, 2, 0, 0, 0, 2, 8, 3, 0, 0, 0],
+            [0, 0, 9, 0, 0, 0, 0, 2, 8, 2, 0, 0, 0],
+        ] {
+            let bad = [
+                b"\x89PNG\r\n\x1a\n".to_vec(),
+                chunk(b"IHDR", &ihdr),
+                chunk(b"IDAT", &idat),
+                chunk(b"IEND", &[]),
+            ]
+            .concat();
+            assert!(decode_png(&bad).is_none());
+        }
+    }
 
     #[test]
     fn approved_default_invoices_have_four_items_and_one_page() {
@@ -1271,7 +1843,7 @@ mod tests {
                 {"label":"Book","amount":8_000_000}
             ],"grossTotal":105_000_000,"discountTotal":discount,"netCommitment":c.payment.amount,"amountDueNow":c.payment.amount}).to_string());
             for kind in [PaymentDocumentKind::Invoice, PaymentDocumentKind::Receipt] {
-                let pdf = render_payment_document(&c, kind);
+                let pdf = render_payment_document(&c, kind, &tenant_001());
                 let text = String::from_utf8_lossy(&pdf);
                 assert!(text.contains("/Count 1"));
                 assert!(!text.contains("Other items"));
@@ -1298,9 +1870,13 @@ mod tests {
         let invoice = render_payment_document(
             &context("SCH-IIHS", "pending"),
             PaymentDocumentKind::Invoice,
+            &tenant_001(),
         );
-        let receipt =
-            render_payment_document(&context("SCH-IISS", "paid"), PaymentDocumentKind::Receipt);
+        let receipt = render_payment_document(
+            &context("SCH-IISS", "paid"),
+            PaymentDocumentKind::Receipt,
+            &tenant_001(),
+        );
         if let Some(directory) = std::env::var_os("WRITE_PAYMENT_PDF_FIXTURES") {
             let directory = std::path::PathBuf::from(directory);
             std::fs::create_dir_all(&directory).expect("create PDF fixture directory");
@@ -1313,12 +1889,17 @@ mod tests {
                 render_payment_document(
                     &context("SCH-IISS", "pending"),
                     PaymentDocumentKind::Invoice,
+                    &tenant_001(),
                 ),
             )
             .expect("write IISS invoice fixture");
             std::fs::write(
                 directory.join("iihs-receipt.pdf"),
-                render_payment_document(&context("SCH-IIHS", "paid"), PaymentDocumentKind::Receipt),
+                render_payment_document(
+                    &context("SCH-IIHS", "paid"),
+                    PaymentDocumentKind::Receipt,
+                    &tenant_001(),
+                ),
             )
             .expect("write IIHS receipt fixture");
         }
@@ -1344,7 +1925,7 @@ mod tests {
         let hydrated = hydrate_offer_items(&c);
         assert_eq!(invoice_line_items(&hydrated).len(), 15);
         assert_eq!(hydrated.payment.gross_amount, Some(15_000_000));
-        let pdf = render_payment_document(&c, PaymentDocumentKind::Invoice);
+        let pdf = render_payment_document(&c, PaymentDocumentKind::Invoice, &tenant_001());
         let text = String::from_utf8_lossy(&pdf);
         assert!(!text.contains("Fee item details"));
         assert!(text.contains("/Count 1"));

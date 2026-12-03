@@ -165,7 +165,8 @@ pub fn request_host(headers: &HeaderMap) -> Option<String> {
         }
     });
     let host = host.to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
+    // An in-cluster caller's `Host` is a bare service name (`admission-service`): not a public host, so no lookup.
+    host.contains('.').then_some(host)
 }
 
 impl Tenancy {
@@ -292,7 +293,9 @@ impl Tenancy {
                     .await
                     .map_err(|_| TenantError::Unavailable)?;
                 match response.status().as_u16() {
+                    // 400: SIS refused the host value itself (not a DNS name); treat it like an unknown host.
                     404 => None,
+                    400 if key.starts_with("host:") => None,
                     200 => {
                         let body: serde_json::Value = response
                             .json()
@@ -518,6 +521,11 @@ mod tests {
             Some("parent.a.test".into())
         );
         assert_eq!(request_host(&HeaderMap::new()), None);
+        // In-cluster callers: a bare service name is no public host.
+        assert_eq!(
+            request_host(&headers(&[("host", "admission-service")])),
+            None
+        );
     }
 
     #[tokio::test]

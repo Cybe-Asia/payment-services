@@ -81,7 +81,7 @@
     "src/utils/jwt.rs": "ff6243ce0b4ce0b3dc6621fae0531989e411f1d52ff9d8a94bf8a04d0aabfcbe",
     "src/utils/mod.rs": "215b475d16186bdaa7187e63929bcd612a338c29d2f64cd3196cca6f7a701ad0",
     "src/utils/response.rs": "d79803a9f7ddab5108d7b6d394afab831b57e7aae68585edab2cebe1215e9db7",
-    "src/utils/tenancy.rs": "3149a18674368b09e894d25291161c36d720345fbbc716cf5eaad47985627d44"
+    "src/utils/tenancy.rs": "8efdf818d6afca0b37bc26e4f9d03e365c58cc37bcab54a55b39c7d4bf5bf6cb"
   },
   "scope": "approved current web integration; school-staging; no automatic GitOps or production promotion"
 }

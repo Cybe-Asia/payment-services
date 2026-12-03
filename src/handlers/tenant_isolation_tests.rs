@@ -2,6 +2,8 @@
 //! tenant-B id it can name, in reads and writes. Opt-in real HTTP + Neo4j; it
 //! creates only UUID-scoped synthetic records. Tenant A is `TENANT-001` (where
 //! unscoped legacy staff live); tenant B is a fresh id from the test registry.
+//! ADR 0030: tenant-wide staff of tenant B work in tenant B from Admin's shared
+//! host (registered to TENANT-001, `parent.a.test` here) and never see tenant A.
 use crate::AppState;
 use neo4rs::{query, Graph};
 use serde_json::json;
@@ -25,7 +27,11 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
     let b = format!("tenant-b-{k}");
     let id = |p: &str| format!("{p}-{k}");
     graph.run(query("
-        CREATE (pa:User {id:$parent_a,email:'parent-a@example.test',qa_key:$k})-[:HAS_APPLICATION]->(:Lead {lead_id:$lead_a,tenant_id:$a,email:'parent-a@example.test',qa_key:$k})
+        CREATE (pa:User {id:$parent_a,email:'parent-a@example.test',qa_key:$k})-[:HAS_APPLICATION]->(la:Lead {lead_id:$lead_a,tenant_id:$a,email:'parent-a@example.test',qa_key:$k})
+        CREATE (la)-[:MADE_PAYMENT]->(:Payment {payment_id:$pay_a,tenant_id:$a,lead_id:$lead_a,payment_type:'application_fee',payment_method:'manual_transfer',status:'pending_review',amount:100,currency:'IDR',created_at:datetime(),qa_key:$k})
+        CREATE (:User {id:$owner_b,email:'owner-b@example.test',qa_key:$k})-[:STAFF_MEMBER]->(:StaffMember {id:$owner_b,membershipStatus:'ACTIVE',roles:['owner'],tenantIds:[$b],schoolIds:[],teamIds:[],qa_key:$k})
+        CREATE (:User {id:$finance_b,email:'finance-b@example.test',qa_key:$k})-[:STAFF_MEMBER]->(:StaffMember {id:$finance_b,membershipStatus:'ACTIVE',roles:['finance_approver'],tenantIds:[$b],schoolIds:[],teamIds:[],qa_key:$k})
+        CREATE (:User {id:$school_staff_b,email:'school-b@example.test',qa_key:$k})-[:STAFF_MEMBER]->(:StaffMember {id:$school_staff_b,membershipStatus:'ACTIVE',roles:['owner'],tenantIds:[$b],schoolIds:[$school_b],teamIds:[],qa_key:$k})
         CREATE (sa:User {id:$staff_a,email:'owner-a@example.test',qa_key:$k})-[:STAFF_MEMBER]->(:StaffMember {id:$staff_a,membershipStatus:'ACTIVE',roles:['owner'],tenantIds:[],schoolIds:[],teamIds:[],qa_key:$k})
         CREATE (lb:Lead {lead_id:$lead_b,tenant_id:$b,email:'parent-b@example.test',target_school_preference:$school_b,qa_key:$k})-[:HAS_STUDENT]->(st:Student {studentId:$student_b,qa_key:$k})
         CREATE (st)-[:HAS_OFFER]->(:Offer {offer_id:$offer_b,tenant_id:$b,status:'accepted',target_school_id:$school_b,qa_key:$k})
@@ -35,6 +41,7 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
         CREATE (:ShopLedgerEntry {id:$entry_b,key:$entry_b,tenant_id:$b,enrolled_student_id:$enrolled_b,kind:'purchase',amount:-1,qa_key:$k})")
         .param("k", k.clone()).param("a", a).param("b", b.clone())
         .param("parent_a", id("parent-a")).param("staff_a", id("staff-a")).param("lead_a", id("LEAD-a"))
+        .param("pay_a", id("PAY-a")).param("owner_b", id("owner-b")).param("finance_b", id("finance-b")).param("school_staff_b", id("school-b"))
         .param("lead_b", id("LEAD-b")).param("student_b", id("STU-b")).param("offer_b", id("OFR-b"))
         .param("pay_b", id("PAY-b")).param("school_b", id("SCH-B").to_uppercase()).param("code_b", id("CB").to_uppercase())
         .param("enrolled_b", id("se-b")).param("entry_b", id("shop-b"))).await.unwrap();
@@ -165,17 +172,111 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
     ] {
         refused(&format!("staff {label}"), req.bearer_auth(&staff).send().await.unwrap().status());
     }
-    // Staff A cannot enter tenant B through tenant B's host.
+    // Staff A on tenant B's host stays in tenant A: the host never moves a
+    // member out of its home tenants (ADR 0030 `for_staff`).
     let host_b = format!("{b}.tenant.test");
-    refused(
-        "staff via tenant B host",
-        http.get(format!("{base}/admin/reviews"))
-            .bearer_auth(&staff)
-            .header("x-forwarded-host", &host_b)
+    let queue = |bearer: &str, host: &str| {
+        http.get(format!(
+            "{base}/admin/reviews?status=pending_review&search={k}"
+        ))
+        .bearer_auth(bearer)
+        .header("x-forwarded-host", host)
+        .send()
+    };
+    let via_b = queue(&staff, &host_b).await.unwrap();
+    assert_eq!(via_b.status(), 200, "staff A via tenant B host");
+    let via_b = via_b.text().await.unwrap();
+    assert!(
+        via_b.contains(&id("PAY-a")) && !via_b.contains(&pay_b),
+        "{via_b}"
+    );
+
+    // Tenant-wide staff of tenant B on Admin's host (registered to TENANT-001)
+    // work in tenant B: queue, detail, settings, payable offers.
+    let admin_host = "parent.a.test";
+    let (owner_b, finance_b) = (token(&id("owner-b")), token(&id("finance-b")));
+    for (label, bearer) in [("owner B", &owner_b), ("finance B", &finance_b)] {
+        let own = queue(bearer, admin_host).await.unwrap();
+        assert_eq!(own.status(), 200, "{label} reads tenant B's queue");
+        let own = own.text().await.unwrap();
+        assert!(
+            own.contains(&pay_b) && !own.contains(&id("PAY-a")),
+            "{label}: {own}"
+        );
+        let detail = http
+            .get(format!("{base}/admin/reviews/{pay_b}"))
+            .bearer_auth(bearer)
+            .header("x-forwarded-host", admin_host)
             .send()
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), 200, "{label} opens a tenant B review");
+    }
+    let settings: serde_json::Value = http
+        .get(format!("{base}/admin/methods"))
+        .bearer_auth(&owner_b)
+        .header("x-forwarded-host", admin_host)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings["data"]["tenantId"], b.as_str(), "owner B settings");
+    let offers = http
+        .get(format!("{base}/admin/leads/{lead_b}/payable-offers"))
+        .bearer_auth(&owner_b)
+        .header("x-forwarded-host", admin_host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(offers.status(), 200, "owner B payable offers");
+    // ... and never reach tenant A's records, whichever host they call.
+    let (pay_a, lead_a) = (id("PAY-a"), id("LEAD-a"));
+    for host in [admin_host, host_b.as_str()] {
+        for (label, req) in [
+            (
+                "review detail",
+                http.get(format!("{base}/admin/reviews/{pay_a}")),
+            ),
+            (
+                "review",
+                http.post(format!("{base}/admin/reviews/{pay_a}/review"))
+                    .json(&json!({"decision":"approve"})),
+            ),
+            (
+                "doku reconcile",
+                http.post(format!("{base}/admin/payments/{pay_a}/reconcile/doku")),
+            ),
+            (
+                "payable offers",
+                http.get(format!("{base}/admin/leads/{lead_a}/payable-offers")),
+            ),
+            (
+                "assisted manual",
+                http.post(format!("{base}/admin/leads/{lead_a}/manual"))
+                    .json(&json!({"paymentType":"application_fee"})),
+            ),
+        ] {
+            refused(
+                &format!("owner B {label} via {host}"),
+                req.bearer_auth(&owner_b)
+                    .header("x-forwarded-host", host)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+            );
+        }
+    }
+    // A school-scoped member of tenant B keeps no role (SIS capability only).
+    assert_eq!(
+        queue(&token(&id("school-b")), admin_host)
             .await
             .unwrap()
             .status(),
+        403,
+        "school-scoped staff B"
     );
     // Public fee read on tenant A's host does not see tenant B's school.
     refused(
@@ -234,9 +335,25 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
         .unwrap();
     let row = rows.next().await.unwrap().unwrap();
     assert_eq!(row.get::<String>("status").unwrap(), "pending_review");
-    assert_eq!(row.get::<i64>("n").unwrap(), 2);
+    assert_eq!(row.get::<i64>("n").unwrap(), 3);
+    let mut rows = graph
+        .execute(
+            query("MATCH (p:Payment {payment_id:$p}) RETURN p.status AS status")
+                .param("p", id("PAY-a")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>("status")
+            .unwrap(),
+        "pending_review"
+    );
     graph
-        .run(query("MATCH (n {qa_key:$k}) DETACH DELETE n").param("k", k))
+        .run(query("MATCH (n) WHERE n.qa_key=$k OR (n:PaymentSettings AND n.tenant_id=$b) DETACH DELETE n").param("k", k).param("b", b.clone()))
         .await
         .unwrap();
 }

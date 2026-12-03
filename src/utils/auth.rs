@@ -270,7 +270,8 @@ pub async fn require_staff(
 /// Lead reach for assisted actions. Mirrors admission-services
 /// `can_view_lead`: lead-scoped marketing staff reach leads they are assigned
 /// to, leads attributed to their marketing owner or team, and the unassigned
-/// pool. Accepts a Lead id or a Student id (walked back to its Lead).
+/// pool. Accepts a Lead id or a Student id (walked back to its Lead). A lead
+/// of another tenant is never reachable, like a missing one (ADR 0030).
 pub async fn staff_can_reach_lead(
     graph: &Graph,
     staff: &AdminAuth,
@@ -280,8 +281,9 @@ pub async fn staff_can_reach_lead(
         return Ok(true);
     }
     let q = Query::new(
-        "MATCH (l:Lead) WHERE l.lead_id = $id \
-            OR EXISTS { MATCH (l)-[:HAS_STUDENT]->(:Student {studentId:$id}) } \
+        "MATCH (l:Lead) WHERE (l.lead_id = $id \
+            OR EXISTS { MATCH (l)-[:HAS_STUDENT]->(:Student {studentId:$id}) }) \
+           AND coalesce(l.tenant_id, $legacy) = $tenant \
          WITH l LIMIT 1 \
          OPTIONAL MATCH (me:MarketingOwner) WHERE toLower(me.email) = toLower($email) \
          OPTIONAL MATCH (mu:User) WHERE toLower(mu.email) = toLower($email) \
@@ -303,7 +305,9 @@ pub async fn staff_can_reach_lead(
             .to_string(),
     )
     .param("id", lead_or_student_id.to_string())
-    .param("email", staff.email.clone());
+    .param("email", staff.email.clone())
+    .param("tenant", staff.tenant.clone())
+    .param("legacy", tenancy::LEGACY_TENANT_ID);
     let unavailable = |e: neo4rs::Error| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -512,7 +516,8 @@ async fn capability_opens(
 
 /// The request's tenant for a staff caller: one of its home tenants
 /// (`StaffMember.tenantIds`, or `TENANT-001` for members saved before ADR 0029
-/// and for legacy allowlist accounts, the Auth T3 rule).
+/// and for legacy allowlist accounts, the Auth T3 rule). Staff hosts are shared,
+/// so a host of another tenant is ignored, never followed (ADR 0030).
 async fn staff_tenant(
     graph: &Graph,
     headers: &HeaderMap,
@@ -521,7 +526,7 @@ async fn staff_tenant(
     let home = crate::repositories::canonical_staff_repository::home_tenants(graph, subject)
         .await
         .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.into_public()))?;
-    Ok(tenancy::current().for_member(headers, &home).await?)
+    Ok(tenancy::current().for_staff(headers, &home).await?)
 }
 
 /// The bearer, only when it is Auth's typed staff credential (already verified

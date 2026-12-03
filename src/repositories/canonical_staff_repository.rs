@@ -106,8 +106,8 @@ pub async fn resolve_staff(graph: &Graph, user_id: &str) -> Result<CanonicalStaf
     let id = row.get::<String>("id").unwrap_or_default();
     let status = row.get::<String>("status").unwrap_or_default();
     let roles = row.get::<Vec<String>>("roles").unwrap_or_default();
-    let tenants = row
-        .get::<Vec<String>>("tenantIds")
+    // `tenantIds` only picks the request tenant (`home_tenants`); a malformed one still fails closed.
+    row.get::<Vec<String>>("tenantIds")
         .ok_or_else(|| "Invalid staff scope".to_string())?;
     let schools = row
         .get::<Vec<String>>("schoolIds")
@@ -115,13 +115,16 @@ pub async fn resolve_staff(graph: &Graph, user_id: &str) -> Result<CanonicalStaf
     let teams = row
         .get::<Vec<String>>("teamIds")
         .ok_or_else(|| "Invalid staff scope".to_string())?;
-    // These legacy endpoints expose global queues and mutations. Only active,
-    // unscoped memberships can use this bridge; callers enforce role capabilities.
-    // Scoped staff remain denied until a resource-level guard is present.
+    // Active, unscoped members (TENANT-001) keep their roles. A tenant-wide
+    // member (tenants only, no schools or teams) keeps them too (ADR 0030), as
+    // SIS and Auth treat it: every route behind `require_admin`, `require_staff`
+    // and `require_finance` caps each read and write at `AdminAuth.tenant`, one
+    // of the member's home tenants. A route that reads across tenants must not
+    // use these gates. School- and team-scoped members stay denied here; only an
+    // SIS capability opens an action for them.
     if !id.is_empty()
         && status == "ACTIVE"
         && !roles.is_empty()
-        && tenants.is_empty()
         && schools.is_empty()
         && teams.is_empty()
     {
@@ -317,8 +320,13 @@ mod tests {
             ("ACTIVE", vec!["admissions_staff"], vec![], vec![]),
             ("ACTIVE", vec!["finance_admin"], vec![], vec![]),
             ("ACTIVE", vec![], vec![], vec![]),
-            ("ACTIVE", vec!["owner"], vec!["other-tenant"], vec![]),
             ("ACTIVE", vec!["owner"], vec![], vec!["school-1"]),
+            (
+                "ACTIVE",
+                vec!["owner"],
+                vec!["other-tenant"],
+                vec!["school-1"],
+            ),
         ] {
             graph.run(query("MATCH (s:StaffMember {id:$id}) SET s.membershipStatus=$status,s.roles=$roles,s.tenantIds=$tenants,s.schoolIds=$schools")
                 .param("id",user.clone()).param("status",status).param("roles",roles).param("tenants",tenants).param("schools",schools)).await.unwrap();
@@ -331,6 +339,17 @@ mod tests {
                 CanonicalAdmin::NotLinked
             );
         }
+        // A tenant-wide Owner of another tenant (ADR 0030) keeps its role: every
+        // admin route caps its reads at the request tenant, one of its own.
+        graph.run(query("MATCH (s:StaffMember {id:$id}) SET s.membershipStatus='ACTIVE',s.roles=['owner'],s.tenantIds=['other-tenant'],s.schoolIds=[],s.teamIds=[]").param("id",user.clone())).await.unwrap();
+        assert_eq!(
+            resolve_admin(&graph, &user).await.unwrap(),
+            CanonicalAdmin::Owner(user.clone())
+        );
+        assert_eq!(
+            home_tenants(&graph, &user).await.unwrap(),
+            vec!["other-tenant".to_string()]
+        );
         graph.run(query("MATCH (u:User {id:$id}) CREATE (u)-[:STAFF_MEMBER]->(:StaffMember {id:$id,membershipStatus:'ACTIVE',roles:['owner']})").param("id",user.clone())).await.unwrap();
         assert_eq!(
             resolve_admin(&graph, &user).await.unwrap(),

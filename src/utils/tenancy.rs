@@ -527,6 +527,28 @@ impl Tenancy {
         }
     }
 
+    /// Staff routes: the tenant is one of the member's home tenants. Staff
+    /// hosts (Admin, the shared API host) serve every tenant but are registered
+    /// to one (Auth refuses unregistered hosts), so the host only picks among
+    /// `home`; a host of another tenant is ignored, never followed (ADR 0029
+    /// Decision 12, ADR 0030). Several home tenants and no host among them: refused.
+    pub async fn for_staff(
+        &self,
+        headers: &HeaderMap,
+        home: &[String],
+    ) -> Result<String, TenantError> {
+        let host = match request_host(headers) {
+            Some(host) => self.lookup(&format!("host:{host}")).await?.map(|e| e.id),
+            None => None,
+        };
+        let tenant = match (host, home) {
+            (Some(tenant), _) if home.contains(&tenant) => tenant,
+            (_, [one]) => one.clone(),
+            _ => return Err(TenantError::Unknown),
+        };
+        self.by_id(&tenant).await
+    }
+
     /// Service-to-service calls name the tenant in `X-Tenant-Id`.
     pub async fn for_service(&self, headers: &HeaderMap) -> Result<String, TenantError> {
         match headers.get("x-tenant-id").and_then(|v| v.to_str().ok()) {
@@ -774,6 +796,57 @@ mod tests {
         assert_eq!(
             t.for_member(&at("svc"), &[]).await,
             Err(TenantError::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn staff_hosts_never_move_a_member_out_of_its_tenants() {
+        let t = two(None);
+        let at = |h: &'static str| headers(&[("host", h)]);
+        let a = vec!["TENANT-001".to_string()];
+        let b = vec!["TENANT-002".to_string()];
+        // The shared staff host (Admin) is registered to TENANT-001 (parent.a.test here).
+        assert_eq!(
+            t.for_staff(&at("parent.a.test"), &b).await,
+            Ok("TENANT-002".into())
+        );
+        assert_eq!(
+            t.for_staff(&at("parent.b.test"), &a).await,
+            Ok("TENANT-001".into())
+        );
+        assert_eq!(
+            t.for_staff(&at("parent.a.test"), &a).await,
+            Ok("TENANT-001".into())
+        );
+        assert_eq!(t.for_staff(&at("svc"), &b).await, Ok("TENANT-002".into()));
+        let both = vec!["TENANT-001".to_string(), "TENANT-002".to_string()];
+        assert_eq!(
+            t.for_staff(&at("parent.b.test"), &both).await,
+            Ok("TENANT-002".into())
+        );
+        assert_eq!(
+            t.for_staff(&at("svc"), &both).await,
+            Err(TenantError::Unknown)
+        );
+        assert_eq!(
+            t.for_staff(&at("svc"), &[]).await,
+            Err(TenantError::Unknown)
+        );
+        // A suspended home tenant does not serve, whatever the host.
+        let c = vec!["TENANT-003".to_string()];
+        assert_eq!(
+            t.for_staff(&at("parent.a.test"), &c).await,
+            Err(TenantError::Unknown)
+        );
+        // The allow-list still decides: a silo of TENANT-001 refuses TENANT-002 staff.
+        let silo = two(Some("TENANT-001"));
+        assert_eq!(
+            silo.for_staff(&at("parent.a.test"), &b).await,
+            Err(TenantError::Forbidden)
+        );
+        assert_eq!(
+            silo.for_staff(&at("svc"), &a).await,
+            Ok("TENANT-001".into())
         );
     }
 

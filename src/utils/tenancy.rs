@@ -65,7 +65,7 @@ impl School {
 fn legacy_record() -> serde_json::Value {
     serde_json::json!({
         "tenantId": LEGACY_TENANT_ID, "name": "IIEC", "status": "active",
-        "brand": {"displayName": "International Islamic Education Council", "logoUrl": "/brand/iiec-logo.png", "shortName": "TWSI",
+        "brand": {"displayName": "International Islamic Education Council", "logoUrl": "/brand/iiec-logo.png", "shortName": "IIEC",
                   "primaryColor": "#0b6e4f", "secondaryColor": "#2b4162", "accentColor": "#e1c15a"},
         "schools": [
             {"schoolId": "SCH-IISS", "name": "International Islamic Secondary School", "code": "IISS",

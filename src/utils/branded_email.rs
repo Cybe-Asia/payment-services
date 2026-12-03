@@ -10,8 +10,6 @@ pub struct Brand {
     pub display_name: String,
     /// Absolute URL or a path the web apps serve (`/brand/…`).
     pub logo_url: Option<String>,
-    /// `brand.shortName`, e.g. `TWSI`: signs lead emails. Falls back to `name` until SIS fills it.
-    pub short_name: String,
     /// `brand.letterhead.lines` (at most 5, each at most 120 characters): offer letter letterhead.
     pub letterhead: Vec<String>,
     /// `brand.emailColour` (`#RRGGBB`); `None` keeps each template's own colour.
@@ -30,9 +28,6 @@ impl Brand {
                 .map(str::to_string)
         };
         // Registry fields added after T1 are optional; values outside the SIS contract are ignored.
-        let short_name = text("shortName")
-            .filter(|v| v.chars().count() <= 32)
-            .unwrap_or_else(|| name.clone());
         let letterhead = record["brand"]["letterhead"]["lines"]
             .as_array()
             .map(|lines| {
@@ -51,7 +46,6 @@ impl Brand {
         (!name.is_empty()).then(|| Self {
             display_name: text("displayName").unwrap_or_else(|| name.clone()),
             logo_url: text("logoUrl"),
-            short_name,
             letterhead,
             email_colour,
             name,

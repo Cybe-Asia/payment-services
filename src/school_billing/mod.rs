@@ -425,6 +425,14 @@ async fn update_program(
     ))
 }
 
+/// Student credit top-ups: the School Shop's wallet (ADR 0027), so they belong to the `shop` module.
+pub fn credit_router() -> Router<AppState> {
+    Router::new().route(
+        "/api/v1/payments/school-billing/students/:student/credit/top-ups",
+        post(top_up),
+    )
+}
+
 pub fn router() -> Router<AppState> {
     const P: &str = "/api/v1/payments/school-billing";
     const A: &str = "/api/v1/payments/admin/school-billing";
@@ -446,10 +454,6 @@ pub fn router() -> Router<AppState> {
         .route(
             &format!("{P}/students/:student/overseas/:program/deposits"),
             post(overseas_deposit),
-        )
-        .route(
-            &format!("{P}/students/:student/credit/top-ups"),
-            post(top_up),
         )
         .route(
             "/api/v1/payments/school-invoices/:id/checkout",

@@ -529,6 +529,14 @@ async fn staff_tenant(
     Ok(tenancy::current().for_staff(headers, &home).await?)
 }
 
+/// The module guard's up-front check (ADR 0029 Decision 9): resolve a staff caller's tenant so a disabled module is
+/// refused before the handler runs. Any failure is left to the handler's own authentication.
+pub async fn resolve_staff_tenant(graph: &Graph, headers: &HeaderMap, jwt_secret: &str) {
+    if let Ok(claims) = staff_claims_from_bearer(headers, jwt_secret) {
+        let _ = staff_tenant(graph, headers, &claims.sub).await;
+    }
+}
+
 /// The bearer, only when it is Auth's typed staff credential (already verified
 /// by `staff_claims_from_bearer`); legacy session tokens never ask SIS.
 fn canonical_bearer(headers: &HeaderMap) -> Option<String> {

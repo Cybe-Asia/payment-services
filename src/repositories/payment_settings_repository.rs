@@ -75,7 +75,7 @@ impl PaymentSettingsSeed {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePaymentSettings {
     #[serde(default)]
@@ -366,7 +366,9 @@ fn legacy_manual_bank_accounts(
     }]
 }
 
-fn sanitize_manual_bank_accounts(accounts: Vec<ManualBankAccount>) -> Vec<ManualBankAccount> {
+pub(crate) fn sanitize_manual_bank_accounts(
+    accounts: Vec<ManualBankAccount>,
+) -> Vec<ManualBankAccount> {
     accounts
         .into_iter()
         .enumerate()

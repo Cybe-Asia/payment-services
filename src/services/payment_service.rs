@@ -1158,7 +1158,18 @@ pub async fn update_payment_settings(
     actor: &str,
 ) -> Result<PaymentSettings, ServiceError> {
     let current = get_payment_settings(graph, seed).await?;
-    let merged = UpdatePaymentSettings {
+    let merged = merge_payment_settings(current, payload);
+    payment_settings_repository::update(graph, &seed.tenant_id, merged, actor)
+        .await
+        .map_err(ServiceError::failed("payment settings update failed"))
+}
+
+/// The settings a save writes: the payload over the current values (fields it leaves out keep theirs).
+pub fn merge_payment_settings(
+    current: PaymentSettings,
+    payload: UpdatePaymentSettings,
+) -> UpdatePaymentSettings {
+    UpdatePaymentSettings {
         xendit_enabled: false,
         doku_enabled: payload.doku_enabled,
         manual_transfer_enabled: payload.manual_transfer_enabled,
@@ -1187,11 +1198,7 @@ pub async fn update_payment_settings(
                 .manual_bank_accounts
                 .unwrap_or(current.manual_bank_accounts),
         ),
-    };
-
-    payment_settings_repository::update(graph, &seed.tenant_id, merged, actor)
-        .await
-        .map_err(ServiceError::failed("payment settings update failed"))
+    }
 }
 
 fn resolve_manual_bank_details(

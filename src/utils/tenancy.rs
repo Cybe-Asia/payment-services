@@ -22,6 +22,8 @@ pub enum TenantError {
     Forbidden,
     /// The registry could not answer; fail closed.
     Unavailable,
+    /// The tenant's plan does not include the module of the route (ADR 0029 Decision 9).
+    ModuleDisabled,
 }
 
 impl From<TenantError> for (StatusCode, String) {
@@ -33,6 +35,7 @@ impl From<TenantError> for (StatusCode, String) {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Tenant registry unavailable".into(),
             ),
+            TenantError::ModuleDisabled => (StatusCode::FORBIDDEN, "module_disabled".into()),
         }
     }
 }
@@ -105,6 +108,8 @@ pub struct Tenancy {
     allow: Option<Vec<String>>,
     source: Source,
     cache: Mutex<HashMap<String, (Instant, Option<Entry>)>>,
+    /// `entitlements` of `Source::Fixed` tenants (tests); absent = every module.
+    fixed_entitlements: HashMap<String, Vec<String>>,
     /// Logo bytes by SIS path; a logo URL is immutable, so a hit never expires. A miss is retried after `TTL`.
     logos: Mutex<LogoCache>,
 }
@@ -142,7 +147,8 @@ pub fn init(tenancy: Tenancy) {
 
 /// The registry view `init` installed. Tests that never call `init` get a
 /// pooled registry: `TENANT-001` (`parent.a.test`), `TENANT-B`
-/// (`parent.b.test`), any other id, and host `<id>.tenant.test` for it.
+/// (`parent.b.test`), `TENANT-NOMOD` (`parent.nomod.test`, only the
+/// `messaging` module), any other id, and host `<id>.tenant.test` for it.
 pub fn current() -> &'static Tenancy {
     CURRENT.get_or_init(|| {
         if cfg!(test) {
@@ -151,15 +157,18 @@ pub fn current() -> &'static Tenancy {
                 &[
                     (LEGACY_TENANT_ID, &["parent.a.test"], true),
                     ("TENANT-B", &["parent.b.test"], true),
+                    ("TENANT-NOMOD", &["parent.nomod.test"], true),
                     ("*", &[], true),
                 ],
             )
+            .with_entitlements("TENANT-NOMOD", &["messaging"])
         } else {
             // `init` runs first in main; fail closed if it did not.
             Tenancy {
                 allow: None,
                 source: Source::Off,
                 cache: Mutex::default(),
+                fixed_entitlements: HashMap::new(),
                 logos: Mutex::default(),
             }
         }
@@ -226,6 +235,7 @@ impl Tenancy {
             allow,
             source,
             cache: Mutex::default(),
+            fixed_entitlements: HashMap::new(),
             logos: Mutex::default(),
         }
     }
@@ -247,7 +257,29 @@ impl Tenancy {
                     .collect(),
             ),
             cache: Mutex::default(),
+            fixed_entitlements: HashMap::new(),
             logos: Mutex::default(),
+        }
+    }
+
+    /// Tests: give a fixed tenant an `entitlements` list.
+    pub fn with_entitlements(mut self, tenant: &str, modules: &[&str]) -> Self {
+        self.fixed_entitlements.insert(
+            tenant.to_string(),
+            modules.iter().map(|m| m.to_string()).collect(),
+        );
+        self
+    }
+
+    fn fixed_entry(&self, id: &str, serving: bool) -> Entry {
+        let mut record = fixed_record(id);
+        if let Some(modules) = self.fixed_entitlements.get(id) {
+            record["entitlements"] = serde_json::json!(modules);
+        }
+        Entry {
+            id: id.to_string(),
+            serving,
+            record,
         }
     }
 
@@ -290,11 +322,7 @@ impl Tenancy {
                     Some(("host", v)) => hosts.iter().any(|h| h == v),
                     _ => false,
                 })
-                .map(|(id, _, serving)| Entry {
-                    id: id.clone(),
-                    serving: *serving,
-                    record: fixed_record(id),
-                })
+                .map(|(id, _, serving)| self.fixed_entry(id, *serving))
                 .or_else(|| {
                     // A `*` entry serves any id, and host `<id>.tenant.test` (graph tests' random tenants).
                     list.iter().any(|(id, _, _)| id == "*").then_some(())?;
@@ -303,11 +331,7 @@ impl Tenancy {
                         ("host", v) => v.strip_suffix(".tenant.test")?,
                         _ => return None,
                     };
-                    Some(Entry {
-                        id: id.to_string(),
-                        serving: true,
-                        record: fixed_record(id),
-                    })
+                    Some(self.fixed_entry(id, true))
                 }),
             Source::Registry { base, token, http } => {
                 let path = "/api/v1/sis-service/internal/tenants";
@@ -360,6 +384,7 @@ impl Tenancy {
         if !self.allowed(&entry.id) {
             return Err(TenantError::Forbidden);
         }
+        module_check(&entry.record)?;
         Ok(entry.id)
     }
 
@@ -653,6 +678,7 @@ mod tests {
                 http: reqwest::Client::new(),
             },
             cache: Mutex::default(),
+            fixed_entitlements: HashMap::new(),
             logos: Mutex::default(),
         };
         let url = |file: &str| {
@@ -875,6 +901,7 @@ mod tests {
             allow: allow.and_then(allow_list),
             source: Source::Off,
             cache: Mutex::default(),
+            fixed_entitlements: HashMap::new(),
             logos: Mutex::default(),
         };
         let any = headers(&[("host", "parent.a.test")]);
@@ -930,6 +957,7 @@ mod tests {
                 http: reqwest::Client::new(),
             },
             cache: Mutex::default(),
+            fixed_entitlements: HashMap::new(),
             logos: Mutex::default(),
         };
         let b = headers(&[("host", "parent.b.test")]);
@@ -945,4 +973,77 @@ mod tests {
             "second read came from the cache"
         );
     }
+}
+
+/// ADR 0029 Decision 9: a route of a module runs inside `guarded`; every tenant the request resolves for a caller
+/// (`for_public`, `for_member`, `for_staff`, `by_id`) must then have the module, else the request is refused with
+/// `403 {"error":{"code":"module_disabled"}}` whatever the handler did with the error. Workers, internal routes and
+/// webhooks run outside a guard and are never refused.
+struct ModuleGuard {
+    module: &'static str,
+    refused: std::sync::atomic::AtomicBool,
+}
+
+tokio::task_local! {
+    static MODULE: std::sync::Arc<ModuleGuard>;
+}
+
+/// True when the registry record enables `module`: an empty or missing `entitlements` list enables every module.
+pub fn entitled(record: &serde_json::Value, module: &str) -> bool {
+    match record["entitlements"].as_array() {
+        Some(list) if !list.is_empty() => list.iter().any(|m| m.as_str() == Some(module)),
+        _ => true,
+    }
+}
+
+fn module_check(record: &serde_json::Value) -> Result<(), TenantError> {
+    MODULE
+        .try_with(|guard| {
+            if entitled(record, guard.module) {
+                Ok(())
+            } else {
+                guard
+                    .refused
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(TenantError::ModuleDisabled)
+            }
+        })
+        .unwrap_or(Ok(()))
+}
+
+/// The `module_disabled` answer.
+pub fn module_disabled(module: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({"error": {"code": "module_disabled", "module": module}})),
+    )
+        .into_response()
+}
+
+/// Runs `before` (an optional up-front tenant resolution), then the handler, inside the module guard.
+pub async fn guarded<B, H>(module: &'static str, before: B, handler: H) -> axum::response::Response
+where
+    B: std::future::Future<Output = ()>,
+    H: std::future::Future<Output = axum::response::Response>,
+{
+    let guard = std::sync::Arc::new(ModuleGuard {
+        module,
+        refused: std::sync::atomic::AtomicBool::new(false),
+    });
+    let refused = |g: &ModuleGuard| g.refused.load(std::sync::atomic::Ordering::SeqCst);
+    MODULE
+        .scope(guard.clone(), async {
+            before.await;
+            if refused(&guard) {
+                return module_disabled(module);
+            }
+            let response = handler.await;
+            if refused(&guard) {
+                module_disabled(module)
+            } else {
+                response
+            }
+        })
+        .await
 }

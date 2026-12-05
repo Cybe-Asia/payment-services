@@ -9,6 +9,7 @@ use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use tracing_subscriber::{fmt, EnvFilter};
 
+mod bank_change;
 mod clients;
 mod config;
 mod database;
@@ -336,14 +337,7 @@ async fn main() {
         }
     }
 
-    let app: Router = Router::new()
-        .route("/api/v1/payments/health", get(health_check))
-        .merge(routes::payment_routes::routes())
-        .merge(school_invoice::router())
-        .merge(school_billing::router())
-        .merge(shop::router())
-        .with_state(state)
-        .layer(TraceLayer::new_for_http());
+    let app: Router = app(state).layer(TraceLayer::new_for_http());
 
     let server_host = std::env::var("SERVER_HOST").unwrap_or_else(|_| "0.0.0.0".into());
     let addr = format!("{}:{}", server_host, cfg.server_port);
@@ -354,6 +348,33 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .expect("payment-service server stopped");
+}
+
+/// Every route, with each module's routes behind the tenant's entitlements (ADR 0029 Decision 9).
+fn app(state: AppState) -> Router {
+    let module = |name: &'static str| {
+        axum::middleware::from_fn_with_state(
+            state.clone(),
+            move |axum::extract::State(s): axum::extract::State<AppState>,
+                  req: axum::extract::Request,
+                  next: axum::middleware::Next| {
+                routes::module_guard(s, name, req, next)
+            },
+        )
+    };
+    Router::new()
+        .route("/api/v1/payments/health", get(health_check))
+        .merge(routes::payment_routes::open_routes())
+        .merge(routes::payment_routes::routes().route_layer(module("admissions")))
+        .merge(
+            school_invoice::router()
+                .merge(school_billing::router())
+                .route_layer(module("school_billing")),
+        )
+        .merge(school_billing::credit_router().route_layer(module("shop")))
+        // Internal shop ledger: called by shop-services, open whatever the tenant's modules (data integrity).
+        .merge(shop::router())
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -367,5 +388,150 @@ mod startup_tests {
         assert_eq!(bootstrap_enabled(Some("false")), Ok(false));
         assert!(bootstrap_enabled(Some("flase")).is_err());
         assert!(bootstrap_enabled(Some("")).is_err());
+    }
+}
+
+/// ADR 0029 Decision 9, two tenants: `TENANT-001` has every module (no list), `TENANT-NOMOD` only `messaging`
+/// (test registry in `utils::tenancy::current`). No graph: the guard answers before any handler needs one.
+#[cfg(test)]
+pub(crate) mod module_guard_tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    pub(crate) fn state() -> AppState {
+        AppState {
+            graph: None,
+            xendit: crate::clients::xendit::XenditClient::new("http://127.0.0.1:1", "", "", ""),
+            doku: crate::clients::doku::DokuClient::new(
+                "http://127.0.0.1:1",
+                "",
+                None,
+                "",
+                "",
+                vec![],
+            ),
+            doku_client_id: String::new(),
+            doku_secret_key: None,
+            legacy_parent_payments_enabled: true,
+            http_client: reqwest::Client::new(),
+            xendit_webhook_token: "t".into(),
+            default_currency: "IDR".into(),
+            default_due_hours: 24,
+            jwt_secret: "s".into(),
+            notification_service_url: "http://127.0.0.1:1".into(),
+            notification_internal_token: None,
+            shop_internal_token: None,
+            frontend_url: "http://127.0.0.1".into(),
+            minio: None,
+            invoice_email_enabled: false,
+            school_billing_return_url: None,
+            payment_settings_seed:
+                crate::repositories::payment_settings_repository::PaymentSettingsSeed {
+                    tenant_id: "TENANT-001".into(),
+                    bank_name: String::new(),
+                    bank_account_name: String::new(),
+                    bank_account_number: String::new(),
+                    instructions: String::new(),
+                },
+        }
+    }
+
+    async fn call(method: &str, path: &str, host: &str) -> (StatusCode, serde_json::Value) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app(state())).await.unwrap() });
+        let response = reqwest::Client::new()
+            .request(method.parse().unwrap(), format!("{base}{path}"))
+            .header("x-forwarded-host", host)
+            .header("content-type", "application/json")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+        (
+            status,
+            response.json().await.unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_disabled_module_is_refused_and_an_enabled_one_is_not() {
+        let routes = [
+            ("GET", "/api/v1/payments/school-invoices", "school_billing"),
+            (
+                "GET",
+                "/api/v1/payments/school-billing/students",
+                "school_billing",
+            ),
+            ("GET", "/api/v1/payments/fees/IISS", "admissions"),
+            (
+                "GET",
+                "/api/v1/payments/preview?admissionId=LEAD-1",
+                "admissions",
+            ),
+            (
+                "POST",
+                "/api/v1/payments/school-billing/students/STU-1/credit/top-ups",
+                "shop",
+            ),
+        ];
+        for (method, path, module) in routes {
+            let (status, body) = call(method, path, "parent.nomod.test").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(body["error"]["code"], "module_disabled", "{path}");
+            assert_eq!(body["error"]["module"], module, "{path}");
+            let (status, body) = call(method, path, "parent.a.test").await;
+            assert_ne!(
+                body["error"]["code"], "module_disabled",
+                "{path} for TENANT-001 ({status})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn health_webhooks_and_bank_settings_stay_open() {
+        for (method, path) in [
+            ("GET", "/api/v1/payments/health"),
+            ("POST", "/api/v1/payments/webhook/xendit"),
+            ("POST", "/api/v1/payments/webhook/doku"),
+            ("GET", "/api/v1/payments/methods"),
+            ("GET", "/api/v1/payments/admin/methods"),
+            ("GET", "/api/v1/payments/admin/bank-changes"),
+            ("GET", "/api/v1/payments/internal/shop/balance"),
+        ] {
+            let (status, body) = call(method, path, "parent.nomod.test").await;
+            assert_ne!(
+                body["error"]["code"], "module_disabled",
+                "{path} ({status})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_staff_tenant_without_the_module_is_refused() {
+        let tenancy = utils::tenancy::current();
+        let refused = utils::tenancy::guarded(
+            "admissions",
+            async {
+                let _ = tenancy
+                    .for_staff(&axum::http::HeaderMap::new(), &["TENANT-NOMOD".into()])
+                    .await;
+            },
+            async { axum::response::IntoResponse::into_response(StatusCode::OK) },
+        )
+        .await;
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        let served = utils::tenancy::guarded(
+            "admissions",
+            async {
+                let _ = tenancy
+                    .for_staff(&axum::http::HeaderMap::new(), &["TENANT-001".into()])
+                    .await;
+            },
+            async { axum::response::IntoResponse::into_response(StatusCode::OK) },
+        )
+        .await;
+        assert_eq!(served.status(), StatusCode::OK);
     }
 }

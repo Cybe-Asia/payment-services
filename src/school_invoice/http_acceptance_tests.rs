@@ -146,8 +146,23 @@ async fn actual_owner_http_proof_receipt_and_scope_denials() {
             .await
             .unwrap()
             .status(),
-        200
+        202
     );
+    // ADR 0029 Decision 12: the mapping now waits for a second Owner. This fixture has one Owner, so the test applies
+    // it as an approval does (`bank_change::approve_handler` runs `payee::configure` as the approving Owner).
+    let mut owner_headers = axum::http::HeaderMap::new();
+    owner_headers.insert(
+        "authorization",
+        format!("Bearer {ownertoken}").parse().unwrap(),
+    );
+    let owner_staff = super::auth::staff(&owner_headers, string(&f, "parentKey")).unwrap();
+    super::payee::configure(
+        &g,
+        &owner_staff,
+        &serde_json::from_value(config.clone()).unwrap(),
+    )
+    .await
+    .unwrap();
     let input = json!({"idempotencyKey":marker,"studentId":child,"payerUserId":payer,"period":"October 2026","description":"Explicit synthetic tuition","amount":100,"currency":"IDR","dueDate":"2026-10-10","bankAccountId":"synthetic-existing-bank"});
     let res = client
         .post(format!("{base}/admin/school-invoices"))

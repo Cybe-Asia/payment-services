@@ -84,9 +84,8 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
                 instructions: String::new(),
             },
     };
-    let app = crate::routes::payment_routes::routes()
-        .merge(crate::shop::router())
-        .with_state(state);
+    // The production router: module guards included (every tenant here has every module).
+    let app = crate::app(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1/payments", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

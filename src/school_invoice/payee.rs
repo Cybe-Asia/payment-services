@@ -8,7 +8,7 @@ use super::{
 use crate::repositories::payment_settings_repository::ManualBankAccount;
 use neo4rs::{query, Graph};
 use serde::{Deserialize, Serialize};
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Configure {
     pub tenant_id: String,

@@ -1310,14 +1310,23 @@ pub async fn admin_update_payment_settings_handler(
         Ok(admin) => admin,
         Err((status, msg)) => return fail(status, &msg),
     };
-    match payment_service::update_payment_settings(
-        &graph,
-        &state.payment_settings_seed.for_tenant(&admin.tenant),
-        payload,
-        &admin.email,
-    )
-    .await
-    .map_err(ServiceError::into_public)
+    let seed = state.payment_settings_seed.for_tenant(&admin.tenant);
+    // ADR 0029 Decision 12: a new payment destination waits for a second Owner; nothing changes now.
+    let current = match payment_service::get_payment_settings(&graph, &seed)
+        .await
+        .map_err(ServiceError::into_public)
+    {
+        Ok(current) => current,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
+    let merged = payment_service::merge_payment_settings(current.clone(), payload.clone());
+    if crate::bank_change::changes_destination(&current, &merged) {
+        return crate::bank_change::request_settings(&graph, &headers, &admin, &current, merged)
+            .await;
+    }
+    match payment_service::update_payment_settings(&graph, &seed, payload, &admin.email)
+        .await
+        .map_err(ServiceError::into_public)
     {
         Ok(settings) => {
             emit_staff_audit(

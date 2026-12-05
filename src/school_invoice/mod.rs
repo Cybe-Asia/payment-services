@@ -224,16 +224,17 @@ async fn configure_payee(
     h: HeaderMap,
     input: Result<Json<payee::Configure>, JsonRejection>,
 ) -> Result<Response, Failure> {
-    let a = auth::staff(&h, &s.jwt_secret)?;
+    auth::staff(&h, &s.jwt_secret)?;
     let input = input.map_err(|_| failure(StatusCode::BAD_REQUEST))?.0;
     if !input.valid() {
         return Err(failure(StatusCode::BAD_REQUEST));
     }
-    Ok(data(
-        payee::configure(graph(&s)?, &a, &input)
-            .await
-            .map_err(owner_error)?,
-    ))
+    // ADR 0029 Decision 12: the mapping waits for a second Owner and is applied by them (`bank_change`).
+    let (status, Json(body)) = crate::bank_change::request_payee(&s, &h, graph(&s)?, &input).await;
+    if status != StatusCode::ACCEPTED {
+        return Err(failure(status));
+    }
+    Ok((status, data(&body["data"])).into_response())
 }
 
 async fn school_configuration(

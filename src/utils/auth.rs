@@ -175,7 +175,7 @@ pub async fn require_admin(
         CanonicalAdmin::NotLinked => {}
     }
 
-    if !is_admin_email(&email) {
+    if !is_admin_email(&email) || !in_staff_namespace(graph, &claims.sub).await? {
         return Err((StatusCode::FORBIDDEN, "Admin access required".to_string()));
     }
 
@@ -254,6 +254,9 @@ pub async fn require_staff(
         CanonicalStaff::NotLinked => {}
     }
 
+    if !in_staff_namespace(graph, &claims.sub).await? {
+        return Err((StatusCode::FORBIDDEN, "Staff access required".to_string()));
+    }
     if is_admin_email(&email) {
         return Ok(AdminAuth::owner(email, tenant));
     }
@@ -287,12 +290,14 @@ pub async fn staff_can_reach_lead(
          WITH l LIMIT 1 \
          OPTIONAL MATCH (me:MarketingOwner) WHERE toLower(me.email) = toLower($email) \
          OPTIONAL MATCH (mu:User) WHERE toLower(mu.email) = toLower($email) \
+           AND coalesce(mu.tenantId, $legacy) = $legacy \
          WITH l, head(collect(me)) AS me, head(collect(mu)) AS mu \
          WITH l, coalesce(me.owner_id, '') AS ownerId, \
               coalesce(me.team_ids, []) + coalesce(mu.staffTeamIds, []) AS teams \
          OPTIONAL MATCH (lo:MarketingOwner {owner_id: l.reference_owner_id}) \
          OPTIONAL MATCH (au:User) \
            WHERE toLower(au.email) = toLower(coalesce(l.assigned_admin_email, '')) \
+             AND coalesce(au.tenantId, $legacy) = $legacy \
          RETURN max(CASE WHEN \
               toLower(coalesce(l.assigned_admin_email, '')) = toLower($email) \
               OR (ownerId <> '' AND coalesce(l.reference_owner_id, '') = ownerId) \
@@ -454,6 +459,9 @@ pub async fn require_finance(
         CanonicalStaff::NotLinked => {}
     }
 
+    if !in_staff_namespace(graph, &claims.sub).await? {
+        return Err((StatusCode::FORBIDDEN, "Finance access required".to_string()));
+    }
     if !approve && is_admin_email(&email) {
         return Ok(AdminAuth::owner(email, tenant));
     }
@@ -545,6 +553,31 @@ fn canonical_bearer(headers: &HeaderMap) -> Option<String> {
     (header.typ.as_deref() == Some("staff-api+jwt")).then_some(token)
 }
 
+/// Legacy staff roles and `ADMIN_EMAILS` are keyed by email in TENANT-001's
+/// namespace: a parent User of another tenant with the same email holds none of
+/// them (ADR 0029 Decision 15). A sub without a User node keeps today's behaviour.
+async fn in_staff_namespace(graph: &Graph, sub: &str) -> Result<bool, (StatusCode, String)> {
+    let q = Query::new(
+        "OPTIONAL MATCH (u:User {id: $sub}) \
+         RETURN count(CASE WHEN coalesce(u.tenantId, 'TENANT-001') <> 'TENANT-001' THEN 1 END) = 0 AS ok"
+            .to_string(),
+    )
+    .param("sub", sub.to_string());
+    let failed = |e: neo4rs::Error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ServiceError::failed("staff namespace lookup")(e).into_public(),
+        )
+    };
+    let mut res = graph.execute(q).await.map_err(failed)?;
+    Ok(res
+        .next()
+        .await
+        .map_err(failed)?
+        .and_then(|row| row.get::<bool>("ok"))
+        .unwrap_or(false))
+}
+
 /// Active staff roles for an email from the shared graph (empty when the
 /// StaffProfile is suspended — deactivation bites here too).
 async fn staff_roles_for_email(
@@ -552,7 +585,7 @@ async fn staff_roles_for_email(
     email: &str,
 ) -> Result<Vec<String>, (StatusCode, String)> {
     let q = Query::new(
-        "MATCH (u:User) WHERE toLower(u.email) = toLower($email) \
+        "MATCH (u:User) WHERE toLower(u.email) = toLower($email) AND coalesce(u.tenantId, 'TENANT-001') = 'TENANT-001' \
          OPTIONAL MATCH (u)-[:STAFF_PROFILE]->(s:StaffProfile) \
          RETURN CASE WHEN s IS NOT NULL AND s.status = 'suspended' THEN [] \
                      ELSE coalesce(u.marketingRoles, u.roles, []) END AS roles LIMIT 1"
@@ -696,7 +729,9 @@ async fn resolve_owned_leads(
         (
             "MATCH (seed:Lead {lead_id: $seed}) \
              OPTIONAL MATCH (u:User)-[:HAS_APPLICATION]->(seed) \
+               WHERE coalesce(u.tenantId, $legacy) = coalesce(seed.tenant_id, $legacy) \
              OPTIONAL MATCH (u)-[:HAS_APPLICATION]->(l:Lead) \
+               WHERE coalesce(u.tenantId, $legacy) = coalesce(l.tenant_id, $legacy) \
              WITH seed, collect(DISTINCT l) AS linked \
              WITH seed.email AS email, CASE WHEN size(linked) = 0 THEN [seed] ELSE linked END AS leads \
              RETURN email, [x IN leads | x.lead_id] AS ids, \
@@ -707,6 +742,7 @@ async fn resolve_owned_leads(
         (
             "MATCH (u:User {id: $seed}) \
              OPTIONAL MATCH (u)-[:HAS_APPLICATION]->(l:Lead) \
+               WHERE coalesce(u.tenantId, $legacy) = coalesce(l.tenant_id, $legacy) \
              WITH u.email AS email, collect(DISTINCT l) AS leads \
              RETURN email, [x IN leads | x.lead_id] AS ids, \
                     [x IN leads | coalesce(x.tenant_id, $legacy)] AS tenants",

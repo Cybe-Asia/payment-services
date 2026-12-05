@@ -376,6 +376,28 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
             .unwrap(),
         "pending_review"
     );
+    // ADR 0029 Decision 15: a tenant-B parent with the email of a legacy TENANT-001 staff
+    // account holds none of that account's email-keyed roles; the staff account still does.
+    graph
+        .run(query("CREATE (:User {id:$legacy,email:'legacy-owner@example.test',marketingRoles:['owner'],qa_key:$k}) \
+                    CREATE (:User {id:$twin,email:'legacy-owner@example.test',parentEmail:'legacy-owner@example.test',tenantId:$b,role:'parent',qa_key:$k})")
+            .param("legacy", id("legacy-owner")).param("twin", id("twin-b")).param("k", k.clone()).param("b", b.clone()))
+        .await
+        .unwrap();
+    let reviews_as = |sub: String| {
+        let bearer = jsonwebtoken::encode(
+            &jsonwebtoken::Header::default(),
+            &json!({"sub":sub,"email":"legacy-owner@example.test","exp":chrono::Utc::now().timestamp()+600}),
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap();
+        http.get(format!("{base}/admin/reviews"))
+            .bearer_auth(bearer)
+            .send()
+    };
+    assert_eq!(reviews_as(id("legacy-owner")).await.unwrap().status(), 200);
+    assert_eq!(reviews_as(id("twin-b")).await.unwrap().status(), 403);
+
     graph
         .run(query("MATCH (n) WHERE n.qa_key=$k OR (n:PaymentSettings AND n.tenant_id=$b) DETACH DELETE n").param("k", k).param("b", b.clone()))
         .await

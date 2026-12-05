@@ -35,12 +35,17 @@ pub async fn get_fee_handler(
     let Some(graph) = state.graph.clone() else {
         return fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error");
     };
-    let tenant = match tenancy::current().for_public(&headers).await {
-        Ok(tenant) => tenant,
-        Err(e) => {
-            let (status, msg): (StatusCode, String) = e.into();
-            return fail(status, &msg);
-        }
+    // Signed-in staff read their own tenant's fee (the Admin AI tool calls in-cluster with no host); anyone else, a
+    // parent bearer included, gets the fee of the host's tenant.
+    let tenant = match auth::require_staff(&graph, &headers, &state.jwt_secret).await {
+        Ok(staff) => staff.tenant,
+        Err(_) => match tenancy::current().for_public(&headers).await {
+            Ok(tenant) => tenant,
+            Err(e) => {
+                let (status, msg): (StatusCode, String) = e.into();
+                return fail(status, &msg);
+            }
+        },
     };
     let school_id =
         match school_repository::find_school_id_by_code(&graph, &tenant, &school_code).await {

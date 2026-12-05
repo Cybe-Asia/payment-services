@@ -36,7 +36,7 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
         CREATE (lb:Lead {lead_id:$lead_b,tenant_id:$b,email:'parent-b@example.test',target_school_preference:$school_b,qa_key:$k})-[:HAS_STUDENT]->(st:Student {studentId:$student_b,qa_key:$k})
         CREATE (st)-[:HAS_OFFER]->(:Offer {offer_id:$offer_b,tenant_id:$b,status:'accepted',target_school_id:$school_b,qa_key:$k})
         CREATE (lb)-[:MADE_PAYMENT]->(:Payment {payment_id:$pay_b,tenant_id:$b,lead_id:$lead_b,payment_type:'application_fee',payment_method:'manual_transfer',status:'pending_review',amount:100,currency:'IDR',created_at:datetime(),qa_key:$k})
-        CREATE (:School {school_id:$school_b,school_code:$code_b,tenant_id:$b,qa_key:$k})
+        CREATE (:School {school_id:$school_b,school_code:$code_b,tenant_id:$b,qa_key:$k})-[:HAS_FEE_STRUCTURE]->(:FeeStructure {fee_structure_id:$fee_b,tenant_id:$b,school_id:$school_b,payment_type:'application_fee',status:'active',amount:100,currency:'IDR',effective_from:datetime(),qa_key:$k})
         CREATE (st)-[:ENROLLED_AS]->(:EnrolledStudent {student_id:$enrolled_b,tenant_id:$b,school_id:$school_b,qa_key:$k})
         CREATE (:ShopLedgerEntry {id:$entry_b,key:$entry_b,tenant_id:$b,enrolled_student_id:$enrolled_b,kind:'purchase',amount:-1,qa_key:$k})")
         .param("k", k.clone()).param("a", a).param("b", b.clone())
@@ -44,7 +44,7 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
         .param("pay_a", id("PAY-a")).param("owner_b", id("owner-b")).param("finance_b", id("finance-b")).param("school_staff_b", id("school-b"))
         .param("lead_b", id("LEAD-b")).param("student_b", id("STU-b")).param("offer_b", id("OFR-b"))
         .param("pay_b", id("PAY-b")).param("school_b", id("SCH-B").to_uppercase()).param("code_b", id("CB").to_uppercase())
-        .param("enrolled_b", id("se-b")).param("entry_b", id("shop-b"))).await.unwrap();
+        .param("enrolled_b", id("se-b")).param("entry_b", id("shop-b")).param("fee_b", id("FEE-b"))).await.unwrap();
 
     let secret = uuid::Uuid::new_v4().to_string();
     let token = |sub: &str| {
@@ -286,6 +286,31 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
             .await
             .unwrap()
             .status(),
+    );
+    // Staff fee reads without a host (the Admin AI tool, in-cluster) follow the session; a parent bearer follows the host.
+    let fee = |bearer: &str, host: Option<&str>| {
+        let req = http
+            .get(format!("{base}/fees/{code_b}"))
+            .bearer_auth(bearer);
+        match host {
+            Some(host) => req.header("x-forwarded-host", host),
+            None => req,
+        }
+        .send()
+    };
+    assert_eq!(
+        fee(&owner_b, None).await.unwrap().status(),
+        200,
+        "owner B reads its fee with no host"
+    );
+    refused(
+        "staff A fee with no host",
+        fee(&staff, None).await.unwrap().status(),
+    );
+    assert_eq!(
+        fee(&parent, Some(host_b.as_str())).await.unwrap().status(),
+        200,
+        "parent bearer on B's host"
     );
     // Shop service acting for tenant A.
     let shop = |r: reqwest::RequestBuilder| {

@@ -11,6 +11,15 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # Disposable graph for the two-tenant isolation gate (ADR 0029 Decision 11).
+    services:
+      neo4j:
+        image: neo4j:5.26-community
+        env:
+          NEO4J_AUTH: neo4j/local-test-only
+        ports: ["7687:7687"]
+        options: >-
+          --health-cmd "cypher-shell -u neo4j -p local-test-only 'RETURN 1'" --health-interval 5s --health-timeout 10s --health-retries 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -63,6 +72,21 @@ jobs:
         run: scripts/check-rulebook.sh
       - name: Tests
         run: cargo test --locked
+      # ADR 0029 Decision 11 (T8): the two-tenant isolation tests block the release. Most are #[ignore]d
+      # because they need a disposable graph (the neo4j service). Each filter must match a passing test,
+      # so a renamed test cannot drop out of the gate unnoticed.
+      - name: Two-tenant isolation gate
+        env:
+          ADMISSIONS_TEST_NEO4J_URI: bolt://127.0.0.1:7687
+          ADMISSIONS_TEST_NEO4J_USER: neo4j
+          ADMISSIONS_TEST_NEO4J_PASSWORD: local-test-only
+        run: |
+          set -o pipefail
+          filters="payment_handler::tenant_isolation::"
+          cargo test --locked -- --include-ignored $filters 2>&1 | tee "$RUNNER_TEMP/isolation.log"
+          for f in $filters; do
+            grep -Eq "^test .*$f.* \.\.\. ok$" "$RUNNER_TEMP/isolation.log" || { echo "::error::no passing isolation test matches $f"; exit 1; }
+          done
       # Report-only until the existing warnings are fixed; target is `-- -D warnings`.
       # cargo clean frees the runner disk this job needs for the image build.
       - name: Clippy

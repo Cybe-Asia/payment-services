@@ -222,6 +222,37 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
         .await
         .unwrap();
     assert_eq!(settings["data"]["tenantId"], b.as_str(), "owner B settings");
+    // Its audit event carries tenant B, so tenant A's audit log never lists it.
+    let put = http
+        .put(format!("{base}/admin/methods"))
+        .bearer_auth(&owner_b)
+        .header("x-forwarded-host", admin_host)
+        .json(&json!({
+            "manualTransferEnabled": settings["data"]["manualTransferEnabled"],
+            "dokuEnabled": settings["data"]["dokuEnabled"],
+            "instructions": "isolation test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 200, "owner B updates its settings");
+    let mut stamped = false;
+    for _ in 0..20 {
+        let mut rows = graph
+            .execute(
+                query("MATCH (e:AuditEvent {action:'payment.settings.updated', actor_email:'owner-b@example.test', tenant_id:$b}) SET e.qa_key=$k RETURN e.event_id AS id")
+                    .param("b", b.clone())
+                    .param("k", k.clone()),
+            )
+            .await
+            .unwrap();
+        if rows.next().await.unwrap().is_some() {
+            stamped = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(stamped, "owner B's settings audit event carries tenant B");
     let offers = http
         .get(format!("{base}/admin/leads/{lead_b}/payable-offers"))
         .bearer_auth(&owner_b)

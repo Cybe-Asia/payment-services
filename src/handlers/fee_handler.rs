@@ -126,6 +126,7 @@ pub async fn update_fee_handler(
         Ok(()) => {
             crate::handlers::payment_handler::emit_staff_audit(
                 graph.clone(),
+                admin.tenant.clone(),
                 admin.email,
                 "payment.fee.updated",
                 "fee_structure",

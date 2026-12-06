@@ -837,6 +837,7 @@ pub async fn admin_assist_offer_manual_payment_handler(
         Ok(outcome) => {
             emit_staff_audit(
                 graph,
+                staff.tenant.clone(),
                 staff.email,
                 "payment.offer_manual.assisted",
                 "lead",
@@ -899,6 +900,7 @@ pub async fn admin_assist_manual_payment_handler(
         Ok(outcome) => {
             emit_staff_audit(
                 graph,
+                staff.tenant.clone(),
                 staff.email,
                 "payment.manual.assisted",
                 "lead",
@@ -987,6 +989,7 @@ pub async fn admin_assist_proof_handler(
     if response.0 == StatusCode::OK {
         emit_staff_audit(
             graph,
+            staff.tenant.clone(),
             staff.email,
             "payment.proof.assisted",
             "lead",
@@ -1002,6 +1005,7 @@ pub async fn admin_assist_proof_handler(
 /// other staff mutation. A failed write never blocks the payment flow.
 pub(crate) fn emit_staff_audit(
     graph: std::sync::Arc<neo4rs::Graph>,
+    tenant: String,
     actor_email: String,
     action: &'static str,
     target_type: &'static str,
@@ -1010,13 +1014,14 @@ pub(crate) fn emit_staff_audit(
     tokio::spawn(async move {
         let q = neo4rs::Query::new(
             "CREATE (:AuditEvent { \
-                event_id: $id, actor_lead_id: '', actor_email: $actor_email, \
+                event_id: $id, tenant_id: $tenant, actor_lead_id: '', actor_email: $actor_email, \
                 action: $action, target_type: $tt, target_id: $tid, \
                 diff: '', created_at: datetime() \
              })"
             .to_string(),
         )
         .param("id", format!("AUDIT-{}", Uuid::new_v4()))
+        .param("tenant", tenant)
         .param("actor_email", actor_email)
         .param("action", action.to_string())
         .param("tt", target_type.to_string())
@@ -1331,6 +1336,7 @@ pub async fn admin_update_payment_settings_handler(
         Ok(settings) => {
             emit_staff_audit(
                 graph.clone(),
+                admin.tenant.clone(),
                 admin.email.clone(),
                 "payment.settings.updated",
                 "payment_settings",
@@ -1506,6 +1512,7 @@ pub async fn admin_review_manual_payment_handler(
         Ok(payment) => {
             emit_staff_audit(
                 graph.clone(),
+                admin.tenant.clone(),
                 admin.email.clone(),
                 audit_action,
                 "payment",

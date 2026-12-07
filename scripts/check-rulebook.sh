@@ -61,3 +61,5 @@ while IFS='=' read -r key value; do
 done <<<"$current"
 if (( failed )); then echo "Rulebook ratchet failed: see docs/engineering/RUST_RULES_OF_THUMB.md §31." >&2; exit 1; fi
 echo "Rulebook ratchet passed."
+# ADR 0035 slice 0: every Neo4j label / Postgres table needs a row in docs/tenant-data-inventory.md.
+scripts/check-tenant-inventory.sh

@@ -123,7 +123,7 @@ action, target_id, before, after, actor, at})`; unique constraints on `plan_id`,
 
 Same authentication as B1 (`X-Internal-Token`, `X-Platform-Actor` on every write). Refusal codes added in B2:
 `SELLER_NOT_SET`, `PAYMENT_INSTRUCTIONS_MISSING`, `NOT_BILLED`, `INVOICE_NOT_FOUND`, `INVOICE_VOID`,
-`INVOICE_HAS_PAYMENTS`, `AMOUNT_EXCEEDS_BALANCE`, `NO_ALLOWED_RECIPIENT`, `EMAIL_UNAVAILABLE` (503),
+`INVOICE_HAS_PAYMENTS`, `PERIOD_ALREADY_INVOICED`, `AMOUNT_EXCEEDS_BALANCE`, `NO_ALLOWED_RECIPIENT`, `EMAIL_UNAVAILABLE` (503),
 `PROOF_STORAGE_UNAVAILABLE` (503), `PROOF_NOT_FOUND`.
 
 Money formatting on documents: every currency has exponent 2. IDR shows whole rupiah (`Rp 1.500.000`, cents only
@@ -170,6 +170,8 @@ type InvoiceInput = {
   tax: { code: string; rateBasisPoints: number } | null;      // code ^[A-Za-z0-9 ._%-]{1,20}$; 0–10000 (1100 = 11 %)
   extraLines: { description: string; quantity: number; unitAmount: number }[];
                                          // 0–10; description 1–200; quantity 1–100000; unitAmount 1–10^12 minor units
+  duplicatePeriodReason?: string | null; // issue only: 10–500; issues although an invoice that is not void already
+                                         // covers exactly this period (audited); ignored by the draft
 };
 
 type Invoice = {
@@ -212,7 +214,12 @@ Status: `void` once voided; else `paid` at balance 0 with a payment, `credited` 
   `409 CURRENCY_NOT_PRICED`, `409 SELLER_NOT_SET`, `409 PAYMENT_INSTRUCTIONS_MISSING` (no lines for the currency),
   `409 VERSION_CONFLICT`, `400 INVALID_INPUT`.
 - `POST …/billing/subscriptions/{tenantId}/invoices` body `InvoiceInput` with `issueKey` → `{"data": Invoice}`; same
-  refusals. Audit `invoice.issued`, plus `student_count.overridden` with the reason when overridden.
+  refusals, plus `409 PERIOD_ALREADY_INVOICED` `{"error": {"code", "invoices": string[]}}` (the numbers) when an
+  invoice of the tenant that is not void has the same `periodStart` and `periodEnd` and no `duplicatePeriodReason`
+  is given. The check runs in the issuing statement under a lock on the subscription, so two operators cannot
+  both issue the period; a repeated `issueKey` still answers its invoice first. Audit `invoice.issued`, plus
+  `student_count.overridden` with the reason when overridden, plus `invoice.same_period_allowed` (reason, `after`
+  `{"existing": [numbers]}`) when the reason was needed. A void invoice frees its period.
 - `GET …/billing/subscriptions/{tenantId}/invoices?cursor=` → `{"data": {"items": Invoice[], "nextCursor": string |
   null}}`, newest issue first, 20 per page; `cursor` is the previous answer's `nextCursor` (opaque, ≤ 200).
 - `GET …/billing/invoices/{invoiceId}` → `{"data": {"invoice": Invoice, "payments": Payment[], "creditNotes":

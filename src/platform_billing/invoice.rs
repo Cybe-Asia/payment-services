@@ -148,6 +148,9 @@ pub struct InvoiceInput {
     pub students_override: Option<StudentsOverride>,
     pub tax: Option<TaxInput>,
     pub extra_lines: Vec<ExtraLine>,
+    /// Issue although an invoice that is not void covers the same period; 10–500 characters, audited.
+    #[serde(default)]
+    pub duplicate_period_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

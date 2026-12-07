@@ -137,30 +137,41 @@ pub async fn invoice_by_issue_key(
 }
 
 /// Issue a computed draft (id and reference set, number empty). `None` when the subscription moved past
-/// `subscription_version`; a constraint failure (the same issue key twice at once) is an error the caller resolves
-/// by reading the key again.
+/// `subscription_version`, or when an invoice that is not void already covers the same period and `duplicate` (the
+/// operator's audited reason) is empty. A constraint failure (the same issue key twice at once) is an error the
+/// caller resolves by reading the key again.
 pub async fn issue(
     graph: &Graph,
     draft: &Invoice,
     subscription_version: i64,
     prefix: &str,
     issue_key: &str,
+    duplicate: &str,
     actor: &str,
 ) -> Result<Option<String>> {
     let id = draft.id.as_deref().ok_or(Error::Unavailable)?;
     let record = serde_json::to_string(draft).map_err(unavailable)?;
     let q = format!(
         "MATCH (s:PlatformSubscription {{tenant_id:$tenant}}) WHERE s.version=$sub_version \
-         {NEXT} WITH c, {NUMBER} AS number \
+         SET s._lock=coalesce(s._lock,0)+1 WITH s \
+         OPTIONAL MATCH (d:PlatformInvoice {{tenant_id:$tenant, period_start:$period_start, period_end:$period_end}}) \
+           WHERE d.status<>'void' \
+         WITH s, collect(d.number) AS existing WHERE size(existing)=0 OR $duplicate<>'' \
+         {NEXT} WITH c, existing, {NUMBER} AS number \
          CREATE (i:PlatformInvoice {{id:$id, tenant_id:$tenant, number:number, issue_key:$key, issued_at:$issued_at, \
-           issue_date:$issue_date, due_date:$due_date, currency:$currency, total:$total, credited:0, paid:0, \
-           status:'issued', version:1, record:$record}}) \
+           issue_date:$issue_date, due_date:$due_date, period_start:$period_start, period_end:$period_end, \
+           currency:$currency, total:$total, credited:0, paid:0, status:'issued', version:1, record:$record}}) \
          CREATE (:PlatformBillingAudit {{id:$audit, tenant_id:$tenant, action:'invoice.issued', target_id:$id, \
            before:null, after:'{{\"number\":\"' + number + '\",\"currency\":\"' + $currency + '\",\"total\":' + \
            toString($total) + '}}', actor:$actor, reason:null, at:$issued_at}}) \
          FOREACH (_ IN CASE WHEN $override='' THEN [] ELSE [1] END | \
            CREATE (:PlatformBillingAudit {{id:$audit2, tenant_id:$tenant, action:'student_count.overridden', \
              target_id:$id, before:null, after:$students, actor:$actor, reason:$override, at:$issued_at}})) \
+         FOREACH (_ IN CASE WHEN size(existing)=0 THEN [] ELSE [1] END | \
+           CREATE (:PlatformBillingAudit {{id:$audit3, tenant_id:$tenant, action:'invoice.same_period_allowed', \
+             target_id:$id, before:null, after:'{{\"existing\":[\"' + \
+               reduce(a='', n IN existing | a + CASE WHEN a='' THEN '' ELSE '\",\"' END + n) + '\"]}}', \
+             actor:$actor, reason:$duplicate, at:$issued_at}})) \
          RETURN number"
     );
     let q = query(&q)
@@ -178,6 +189,10 @@ pub async fn issue(
         .param("record", record)
         .param("audit", uuid::Uuid::new_v4().to_string())
         .param("audit2", uuid::Uuid::new_v4().to_string())
+        .param("audit3", uuid::Uuid::new_v4().to_string())
+        .param("period_start", draft.period_start.as_str())
+        .param("period_end", draft.period_end.as_str())
+        .param("duplicate", duplicate)
         .param(
             "override",
             draft.students.override_reason.clone().unwrap_or_default(),
@@ -185,6 +200,28 @@ pub async fn issue(
         .param("students", json!(draft.students).to_string())
         .param("actor", actor);
     Ok(first(graph, q).await?.and_then(|r| r.get("number")))
+}
+
+/// Numbers of the tenant's invoices for exactly this period that are not void.
+pub async fn same_period(
+    graph: &Graph,
+    tenant: &str,
+    start: &str,
+    end: &str,
+) -> Result<Vec<String>> {
+    let q = query(
+        "MATCH (i:PlatformInvoice {tenant_id:$tenant, period_start:$start, period_end:$end}) \
+         WHERE i.status<>'void' RETURN i.number AS number ORDER BY number",
+    )
+    .param("tenant", tenant)
+    .param("start", start)
+    .param("end", end);
+    let mut rows = graph.execute(q).await.map_err(unavailable)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(unavailable)? {
+        out.extend(row.get::<String>("number"));
+    }
+    Ok(out)
 }
 
 /// A tenant's invoices, newest issue first; the cursor is `issued_at|id` of the last one shown.

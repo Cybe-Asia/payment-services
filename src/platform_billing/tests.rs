@@ -619,10 +619,32 @@ async fn invoices_are_numbered_paid_credited_voided_emailed_and_exported() {
     .await
     .1;
     assert_eq!(again["data"]["id"], first["id"], "idempotent issue");
-    let second = call(
+
+    // A second invoice for the same period is refused unless the operator gives a reason, which is audited.
+    let (status, refused) = call(
         "POST",
         format!("/subscriptions/{x}/invoices"),
         Some(input(Some(format!("key-{k}-two")))),
+    )
+    .await;
+    assert_eq!(
+        (status, &refused["error"]["code"], &refused["error"]["invoices"]),
+        (409, &json!("PERIOD_ALREADY_INVOICED"), &json!([first["number"]]))
+    );
+    let mut too_short = input(Some(format!("key-{k}-two")));
+    too_short["duplicatePeriodReason"] = json!("again");
+    assert_eq!(
+        call("POST", format!("/subscriptions/{x}/invoices"), Some(too_short))
+            .await
+            .0,
+        400
+    );
+    let mut deliberate = input(Some(format!("key-{k}-two")));
+    deliberate["duplicatePeriodReason"] = json!("Supplement for the second campus");
+    let second = call(
+        "POST",
+        format!("/subscriptions/{x}/invoices"),
+        Some(deliberate),
     )
     .await
     .1["data"]
@@ -892,6 +914,20 @@ async fn invoices_are_numbered_paid_credited_voided_emailed_and_exported() {
         .find(|i| i["action"] == "invoice.voided")
         .unwrap();
     assert_eq!(voided["reason"], "Issued by mistake");
+    let allowed = audit["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["action"] == "invoice.same_period_allowed")
+        .unwrap();
+    assert_eq!(
+        (&allowed["reason"], &allowed["targetId"], &allowed["after"]),
+        (
+            &json!("Supplement for the second campus"),
+            &second["id"],
+            &json!({"existing": [first["number"]]})
+        )
+    );
 
     g.run(
         query(

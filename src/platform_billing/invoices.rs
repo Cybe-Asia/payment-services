@@ -146,6 +146,14 @@ pub async fn issue(
         .clone()
         .filter(|k| invoice::issue_key(k))
         .ok_or_else(invalid)?;
+    let duplicate = input
+        .duplicate_period_reason
+        .as_deref()
+        .unwrap_or("")
+        .trim();
+    if input.duplicate_period_reason.is_some() && !invoice::reason(duplicate) {
+        return Err(invalid());
+    }
     let g = graph(&s)?;
     // The same draft issued twice (a double click, a retry) answers the first invoice.
     if let Some(inv) = ledger::invoice_by_issue_key(g, &t, &key)
@@ -162,9 +170,30 @@ pub async fn issue(
     d.version = 1;
     d.issued_at = Some(now());
     d.issued_by = Some(actor.clone());
-    match ledger::issue(g, &d, input.subscription_version, &prefix, &key, &actor).await {
+    match ledger::issue(
+        g,
+        &d,
+        input.subscription_version,
+        &prefix,
+        &key,
+        duplicate,
+        &actor,
+    )
+    .await
+    {
         Ok(Some(_)) => {}
         Ok(None) => {
+            let existing = ledger::same_period(g, &t, &d.period_start, &d.period_end)
+                .await
+                .map_err(failed)?;
+            if !existing.is_empty() && duplicate.is_empty() {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(
+                        json!({"error": {"code": "PERIOD_ALREADY_INVOICED", "invoices": existing}}),
+                    ),
+                ));
+            }
             let current = repository::subscriptions(g, Some(&t))
                 .await
                 .map_err(failed)?;

@@ -436,3 +436,166 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
         .await
         .unwrap();
 }
+
+/// ADR 0035 ownership gap (2026-12-07): a Shop wallet carries its tenant and school. The same enrolled
+/// student id in tenant A and tenant B: A's wallet, balance and entries never include B's rows, B moves
+/// nothing through A's wallet, and the prepared backfill gives a keyless wallet the tenant of its ledger.
+#[tokio::test]
+#[ignore = "requires disposable ADMISSIONS_TEST_NEO4J_URI"]
+async fn shop_wallets_stay_in_their_tenant() {
+    use crate::shop::{post, wallet, Kind, Movement, Posting};
+    let env = |k: &str| std::env::var(k).unwrap();
+    let uri = env("ADMISSIONS_TEST_NEO4J_URI");
+    assert!(
+        uri.starts_with("bolt://127.0.0.1:"),
+        "a disposable local graph only"
+    );
+    let graph = Arc::new(
+        Graph::new(
+            uri.as_str(),
+            env("ADMISSIONS_TEST_NEO4J_USER").as_str(),
+            env("ADMISSIONS_TEST_NEO4J_PASSWORD").as_str(),
+        )
+        .await
+        .unwrap(),
+    );
+    let k = uuid::Uuid::new_v4().simple().to_string();
+    let a = crate::utils::tenancy::LEGACY_TENANT_ID;
+    let b = format!("tenant-b-{k}");
+    let enrolled = format!("se-{k}");
+    // A paid credit top-up of the same child id in each tenant, and one tenant-B purchase.
+    graph
+        .run(query("UNWIND [[$a,50000],[$b,70000]] AS t CREATE (:SchoolInvoice {id:$k+t[0],tenant_id:t[0],enrolled_student_id:$enrolled,status:'paid',qa_key:$k})-[:BILLED_AS]->(:SchoolBillingLine {invoice_id:$k+t[0],category:'student_credit',amount:t[1],qa_key:$k}) \
+                    WITH count(*) AS made CREATE (:ShopLedgerEntry {id:$k+'-b-buy',key:$k+'-b-buy',tenant_id:$b,school_id:'SCH-B',enrolled_student_id:$enrolled,kind:'purchase',amount:-1000,ref_id:'order-b',created_at:datetime(),qa_key:$k})")
+            .param("a", a).param("b", b.clone()).param("k", k.clone()).param("enrolled", enrolled.clone()))
+        .await
+        .unwrap();
+    let ka = format!("{k}-a-buy");
+    let posted = post(
+        &graph,
+        &Movement {
+            key: &ka,
+            tenant_id: a,
+            school_id: "SCH-A",
+            enrolled_student_id: &enrolled,
+            kind: Kind::Purchase,
+            amount: 3000,
+            ref_id: "order-a",
+            actor_id: "actor-a",
+            purchase_key: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        posted,
+        Posting::Done { balance: 47_000 },
+        "B's top-up and purchase never count for A"
+    );
+    let mut rows = graph
+        .execute(query("MATCH (w:ShopWallet {enrolled_student_id:$e}) RETURN w.tenant_id AS tenant,w.school_id AS school").param("e", enrolled.clone()))
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(
+        (
+            row.get::<String>("tenant").unwrap(),
+            row.get::<String>("school").unwrap()
+        ),
+        (a.to_string(), "SCH-A".to_string())
+    );
+    drop(rows);
+
+    let (balance_a, entries_a) = wallet(&graph, a, &enrolled).await.unwrap();
+    assert_eq!(
+        (
+            balance_a,
+            entries_a
+                .iter()
+                .map(|e| e.ref_id.as_str())
+                .collect::<Vec<_>>()
+        ),
+        (47_000, vec!["order-a"])
+    );
+    let (balance_b, entries_b) = wallet(&graph, &b, &enrolled).await.unwrap();
+    assert_eq!(
+        (
+            balance_b,
+            entries_b
+                .iter()
+                .map(|e| e.ref_id.as_str())
+                .collect::<Vec<_>>()
+        ),
+        (69_000, vec!["order-b"])
+    );
+
+    // Tenant B moves nothing through A's wallet: refused, and no entry is written.
+    let kb = format!("{k}-b-second");
+    assert!(post(
+        &graph,
+        &Movement {
+            key: &kb,
+            tenant_id: &b,
+            school_id: "SCH-B",
+            enrolled_student_id: &enrolled,
+            kind: Kind::Purchase,
+            amount: 1,
+            ref_id: "order-b2",
+            actor_id: "actor-b",
+            purchase_key: None
+        }
+    )
+    .await
+    .is_err());
+    let count = |cypher: &'static str| {
+        let graph = graph.clone();
+        let k = k.clone();
+        async move {
+            let mut rows = graph.execute(query(cypher).param("k", k)).await.unwrap();
+            rows.next().await.unwrap().unwrap().get::<i64>("n").unwrap()
+        }
+    };
+    assert_eq!(
+        count("MATCH (e:ShopLedgerEntry) WHERE e.key STARTS WITH $k RETURN count(e) AS n").await,
+        2
+    );
+
+    // A wallet written before the fix has no tenant: the prepared backfill gives it the tenant of its
+    // ledger (here only A's entry is left, so the ledger names one tenant).
+    graph
+        .run(
+            query("MATCH (w:ShopWallet {enrolled_student_id:$e}) REMOVE w.tenant_id,w.school_id")
+                .param("e", enrolled.clone()),
+        )
+        .await
+        .unwrap();
+    graph
+        .run(
+            query("MATCH (e:ShopLedgerEntry {key:$k+'-b-buy'}) DETACH DELETE e")
+                .param("k", k.clone()),
+        )
+        .await
+        .unwrap();
+    let backfill = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/tenant-backfill/20261207-shop-wallet-tenant.apply.cypher"
+    ))
+    .unwrap();
+    let statement: String = backfill
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for _ in 0..2 {
+        graph
+            .run(query(statement.trim().trim_end_matches(';')))
+            .await
+            .unwrap();
+    }
+    assert_eq!(count("MATCH (w:ShopWallet {enrolled_student_id:'se-'+$k,tenant_id:'TENANT-001',school_id:'SCH-A'}) RETURN count(w) AS n").await, 1);
+
+    graph
+        .run(query("MATCH (n) WHERE n.qa_key=$k OR (n:ShopLedgerEntry AND n.key STARTS WITH $k) OR (n:ShopWallet AND n.enrolled_student_id=$e) DETACH DELETE n").param("k", k.clone()).param("e", enrolled))
+        .await
+        .unwrap();
+}

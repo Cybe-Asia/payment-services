@@ -207,7 +207,8 @@ pub async fn summary(graph: &Graph, c: Child) -> Result<ChildView> {
         .filter(|b| b.category == "student_credit")
         .cloned()
         .collect();
-    let (balance, entries) = crate::shop::wallet(graph, &c.enrolled_student_id).await?;
+    let (balance, entries) =
+        crate::shop::wallet(graph, &c.tenant_id, &c.enrolled_student_id).await?;
     Ok(ChildView {
         credit: CreditView {
             balance,

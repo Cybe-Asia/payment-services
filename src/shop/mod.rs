@@ -11,8 +11,9 @@ use serde::Serialize;
 /// Largest single ledger movement, the same ceiling as one top-up.
 const MAX_AMOUNT: i64 = crate::school_billing::model::MAX_TOP_UP;
 
-const TOP_UPS: &str = "OPTIONAL MATCH (i:SchoolInvoice {enrolled_student_id:w.enrolled_student_id,status:'paid'})-[:BILLED_AS]->(l:SchoolBillingLine {category:'student_credit'}) WHERE l.invoice_id=i.id RETURN coalesce(sum(l.amount),0) AS topups";
-const MOVED: &str = "OPTIONAL MATCH (e:ShopLedgerEntry {enrolled_student_id:w.enrolled_student_id}) RETURN coalesce(sum(e.amount),0) AS moved";
+// Both read only the caller's tenant; a row without `tenant_id` is TENANT-001's (ADR 0035).
+const TOP_UPS: &str = "OPTIONAL MATCH (i:SchoolInvoice {enrolled_student_id:w.enrolled_student_id,status:'paid'})-[:BILLED_AS]->(l:SchoolBillingLine {category:'student_credit'}) WHERE l.invoice_id=i.id AND coalesce(i.tenant_id,'TENANT-001')=$tenant RETURN coalesce(sum(l.amount),0) AS topups";
+const MOVED: &str = "OPTIONAL MATCH (e:ShopLedgerEntry {enrolled_student_id:w.enrolled_student_id}) WHERE coalesce(e.tenant_id,'TENANT-001')=$tenant RETURN coalesce(sum(e.amount),0) AS moved";
 
 fn unavailable(_: impl std::fmt::Debug) -> Error {
     Error::Unavailable
@@ -84,6 +85,9 @@ pub enum Posting {
 
 /// Records one movement. The wallet node is write-locked first, so two debits
 /// of one child never both read the old balance; the balance cannot go below 0.
+/// The wallet takes the tenant and school of its first movement (a wallet written
+/// before it had them takes the caller's, which the route checked); a wallet of
+/// another tenant moves nothing.
 pub async fn post(graph: &Graph, m: &Movement<'_>) -> Result<Posting> {
     if !(1..=MAX_AMOUNT).contains(&m.amount)
         || ![m.key, m.enrolled_student_id, m.ref_id, m.actor_id]
@@ -98,7 +102,7 @@ pub async fn post(graph: &Graph, m: &Movement<'_>) -> Result<Posting> {
         Kind::Purchase => -m.amount,
         Kind::Refund => m.amount,
     };
-    let q = query(&format!("MERGE (w:ShopWallet {{enrolled_student_id:$enrolled}}) SET w._lock=coalesce(w._lock,0)+1 WITH w OPTIONAL MATCH (x:ShopLedgerEntry {{key:$key}}) OPTIONAL MATCH (p:ShopLedgerEntry {{key:$purchase,kind:'purchase',enrolled_student_id:$enrolled}}) CALL {{ OPTIONAL MATCH (r:ShopLedgerEntry {{purchase_key:$purchase,kind:'refund'}}) RETURN coalesce(sum(r.amount),0) AS refunded }} CALL {{ WITH w {TOP_UPS} }} CALL {{ WITH w {MOVED} }} WITH x,topups+moved AS balance,($kind='purchase' OR (p IS NOT NULL AND refunded+$amount<=-p.amount)) AS bound FOREACH (_ IN CASE WHEN x IS NULL AND bound AND balance+$amount>=0 THEN [1] ELSE [] END | CREATE (:ShopLedgerEntry {{id:$id,key:$key,tenant_id:$tenant,school_id:$school,enrolled_student_id:$enrolled,kind:$kind,amount:$amount,ref_id:$ref,purchase_key:CASE WHEN $purchase='' THEN null ELSE $purchase END,actor_id:$actor,created_at:datetime()}})) RETURN x IS NOT NULL AS replay,bound,coalesce(x.enrolled_student_id,'') AS x_enrolled,toString(coalesce(x.amount,0)) AS x_amount,toString(balance) AS balance"))
+    let q = query(&format!("MERGE (w:ShopWallet {{enrolled_student_id:$enrolled}}) SET w._lock=coalesce(w._lock,0)+1,w.tenant_id=coalesce(w.tenant_id,$tenant),w.school_id=coalesce(w.school_id,$school) WITH w OPTIONAL MATCH (x:ShopLedgerEntry {{key:$key}}) OPTIONAL MATCH (p:ShopLedgerEntry {{key:$purchase,kind:'purchase',enrolled_student_id:$enrolled,tenant_id:$tenant}}) CALL {{ OPTIONAL MATCH (r:ShopLedgerEntry {{purchase_key:$purchase,kind:'refund',tenant_id:$tenant}}) RETURN coalesce(sum(r.amount),0) AS refunded }} CALL {{ WITH w {TOP_UPS} }} CALL {{ WITH w {MOVED} }} WITH x,topups+moved AS balance,w.tenant_id=$tenant AND ($kind='purchase' OR (p IS NOT NULL AND refunded+$amount<=-p.amount)) AS bound FOREACH (_ IN CASE WHEN x IS NULL AND bound AND balance+$amount>=0 THEN [1] ELSE [] END | CREATE (:ShopLedgerEntry {{id:$id,key:$key,tenant_id:$tenant,school_id:$school,enrolled_student_id:$enrolled,kind:$kind,amount:$amount,ref_id:$ref,purchase_key:CASE WHEN $purchase='' THEN null ELSE $purchase END,actor_id:$actor,created_at:datetime()}})) RETURN x IS NOT NULL AS replay,bound,coalesce(x.enrolled_student_id,'') AS x_enrolled,toString(coalesce(x.amount,0)) AS x_amount,toString(balance) AS balance"))
         .param("enrolled", m.enrolled_student_id.to_string())
         .param("key", m.key.to_string())
         .param("id", format!("SLE-{}", uuid::Uuid::new_v4().simple()))
@@ -128,7 +132,7 @@ pub async fn post(graph: &Graph, m: &Movement<'_>) -> Result<Posting> {
             return Ok((false, Posting::Done { balance }));
         }
         if !row.get::<bool>("bound").ok_or(Error::Unavailable)? {
-            // No such purchase for this child, or its refunds would exceed it.
+            // Another tenant's wallet, no such purchase for this child, or its refunds would exceed it.
             return Err(Error::Conflict);
         }
         if balance + amount < 0 {
@@ -192,11 +196,12 @@ pub struct Entry {
 }
 
 /// The child's balance and ledger entries, newest first.
-pub async fn wallet(graph: &Graph, enrolled: &str) -> Result<(i64, Vec<Entry>)> {
+pub async fn wallet(graph: &Graph, tenant: &str, enrolled: &str) -> Result<(i64, Vec<Entry>)> {
     let mut rows = graph
         .execute(
-            query(&format!("WITH {{enrolled_student_id:$enrolled}} AS w CALL {{ WITH w {TOP_UPS} }} CALL {{ WITH w {MOVED} }} CALL {{ WITH w OPTIONAL MATCH (e:ShopLedgerEntry {{enrolled_student_id:w.enrolled_student_id}}) WITH e ORDER BY e.created_at DESC,e.id LIMIT 500 RETURN collect(CASE WHEN e IS NULL THEN null ELSE [e.id,e.kind,toString(e.amount),e.ref_id,toString(e.created_at)] END) AS entries }} RETURN toString(topups+moved) AS balance,entries"))
-                .param("enrolled", enrolled.to_string()),
+            query(&format!("WITH {{enrolled_student_id:$enrolled}} AS w CALL {{ WITH w {TOP_UPS} }} CALL {{ WITH w {MOVED} }} CALL {{ WITH w OPTIONAL MATCH (e:ShopLedgerEntry {{enrolled_student_id:w.enrolled_student_id}}) WHERE coalesce(e.tenant_id,'TENANT-001')=$tenant WITH e ORDER BY e.created_at DESC,e.id LIMIT 500 RETURN collect(CASE WHEN e IS NULL THEN null ELSE [e.id,e.kind,toString(e.amount),e.ref_id,toString(e.created_at)] END) AS entries }} RETURN toString(topups+moved) AS balance,entries"))
+                .param("enrolled", enrolled.to_string())
+                .param("tenant", tenant.to_string()),
         )
         .await
         .map_err(unavailable)?;
@@ -363,7 +368,9 @@ async fn balance(
         return Err(coded(StatusCode::BAD_REQUEST, "INVALID_INPUT"));
     }
     enrolled_in(graph(&s)?, &tenant, &enrolled).await?;
-    let (balance, _) = wallet(graph(&s)?, &enrolled).await.map_err(failed)?;
+    let (balance, _) = wallet(graph(&s)?, &tenant, &enrolled)
+        .await
+        .map_err(failed)?;
     Ok(Json(json!({"data":{"balance":balance}})))
 }
 

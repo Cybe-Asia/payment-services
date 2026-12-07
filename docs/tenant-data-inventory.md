@@ -68,7 +68,7 @@ Postgres table named in source has no row here. Checked against source on 2026-1
 | `SchoolInvoiceSettlement` | yes | `parent: SchoolInvoice via invoice_id` | yes | 5 | no relationship (`school_billing/checkout.rs:254`, `school_invoice/repository.rs:547`) |
 | `Section` | no | `tenant_id` | — (exported by SIS) | — | owner: sis-services |
 | `ShopLedgerEntry` | yes | `tenant_id` | yes | 7 | also `school_id`, `enrolled_student_id` (`shop/mod.rs:101`) |
-| `ShopWallet` | yes | `GAP — only enrolled_student_id` | yes | 7 | lock node, no data (`shop/mod.rs:101`); see Gaps |
+| `ShopWallet` | yes | `tenant_id` | yes | 7 | also `school_id`; lock node, no data, set from the first movement (`shop/mod.rs`); wallet reads take the caller's tenant; older rows by backfill `docs/tenant-backfill/20261207-shop-wallet-tenant` |
 | `StaffMember` | no | `tenantIds (list)` | — (exported by auth) | — | owner: auth-services; empty list = TENANT-001 |
 | `StaffProfile` | no | `parent: User via STAFF_PROFILE` | — (exported by auth) | — | owner: auth-services / admission-services (legacy) |
 | `Student` | yes | `parent: Lead via HAS_STUDENT` | — (exported by admission) | — | SET `applicantStatus` only (`payment_service.rs:1602`, `:1626`); owner: admission-services |
@@ -97,6 +97,10 @@ Postgres table named in source has no row here. Checked against source on 2026-1
 All their labels also appear literally in source and have rows above.
 
 ## Gaps
-- `ShopWallet` (`src/shop/mod.rs:101`): MERGE on `enrolled_student_id` only, no tenant/school key and no owned parent
-  (the student is SIS's `EnrolledStudent`). Fix: `ON CREATE SET w.tenant_id=$tenant, w.school_id=$school` in that
-  MERGE + additive backfill from the wallet's `ShopLedgerEntry` (or `EnrolledStudent.tenant_id`).
+
+None open. `ShopWallet` closed 2026-12-07 (branch `fix/tenant-ownership-gaps-20261207`): the wallet MERGE sets
+`tenant_id`/`school_id` (a keyless wallet takes the caller's on its next movement; a wallet of another tenant moves
+nothing), balance and entry reads are tenant-scoped (missing `tenant_id` = TENANT-001), and older wallets are filled by
+`docs/tenant-backfill/20261207-shop-wallet-tenant.{dryrun,apply}.cypher` (prepared, not run). The internal route
+`GET /internal/shop/wallets/:enrolled` already takes the tenant from `X-Tenant-Id`; its path is unchanged. Two-tenant
+test: `payment_handler::tenant_isolation::shop_wallets_stay_in_their_tenant`.

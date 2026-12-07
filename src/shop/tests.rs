@@ -31,7 +31,7 @@ async fn child(g: &Graph, paid: i64) -> String {
 fn movement<'a>(enrolled: &'a str, key: &'a str, kind: Kind, amount: i64) -> Movement<'a> {
     Movement {
         key,
-        tenant_id: "t",
+        tenant_id: "TENANT-001",
         school_id: "s",
         enrolled_student_id: enrolled,
         kind,
@@ -47,7 +47,7 @@ fn movement<'a>(enrolled: &'a str, key: &'a str, kind: Kind, amount: i64) -> Mov
 async fn ledger_moves_the_balance_once_and_never_below_zero() {
     let g = graph().await;
     let e = child(&g, 50_000).await;
-    assert_eq!(wallet(&g, &e).await.unwrap().0, 50_000);
+    assert_eq!(wallet(&g, "TENANT-001", &e).await.unwrap().0, 50_000);
     // Keys are unique in the whole graph, so each run needs its own.
     let k = |name: &str| format!("{e}-{name}");
     let (k_buy, k_big, k_back, k_zero) = (k("buy"), k("big"), k("back"), k("zero"));
@@ -105,9 +105,12 @@ async fn ledger_moves_the_balance_once_and_never_below_zero() {
         Err(Error::Denied)
     ));
     // The Shop can ask whether a key ever moved money.
-    assert_eq!(recorded(&g, "t", &k_buy).await.unwrap(), Some(-23_000));
-    assert_eq!(recorded(&g, "t", &k_big).await.unwrap(), None);
-    let (balance, entries) = wallet(&g, &e).await.unwrap();
+    assert_eq!(
+        recorded(&g, "TENANT-001", &k_buy).await.unwrap(),
+        Some(-23_000)
+    );
+    assert_eq!(recorded(&g, "TENANT-001", &k_big).await.unwrap(), None);
+    let (balance, entries) = wallet(&g, "TENANT-001", &e).await.unwrap();
     assert_eq!(balance, 32_000);
     assert_eq!(
         entries
@@ -141,5 +144,5 @@ async fn concurrent_debits_cannot_overdraw() {
         .filter(|r| matches!(r, Ok(Posting::Done { .. })))
         .count();
     assert_eq!(done, 2, "50.000 pays for exactly two 20.000 debits");
-    assert_eq!(wallet(&g, &e).await.unwrap().0, 10_000);
+    assert_eq!(wallet(&g, "TENANT-001", &e).await.unwrap().0, 10_000);
 }

@@ -19,6 +19,7 @@ mod models;
 mod repositories;
 mod routes;
 mod school_billing;
+mod platform_billing;
 mod school_invoice;
 mod services;
 mod shop;
@@ -49,6 +50,8 @@ pub struct AppState {
     pub notification_service_url: String,
     pub notification_internal_token: Option<String>,
     pub shop_internal_token: Option<String>,
+    /// `PLATFORM_BILLING_TOKEN`: the Platform Console BFF (ADR 0034); unset answers 503 on those routes.
+    pub platform_billing_token: Option<String>,
     pub frontend_url: String,
     pub minio: Option<MinioClient>,
     pub invoice_email_enabled: bool,
@@ -182,6 +185,9 @@ async fn main() {
         shop::init(&graph)
             .await
             .expect("shop schema migration failed");
+        platform_billing::repository::init(&graph)
+            .await
+            .expect("platform billing schema migration failed");
         info!("school invoice schema migration complete");
         return;
     }
@@ -296,6 +302,7 @@ async fn main() {
         notification_service_url: cfg.notification_service_url.clone(),
         notification_internal_token: cfg.notification_internal_token.clone(),
         shop_internal_token: cfg.shop_internal_token.clone(),
+        platform_billing_token: cfg.platform_billing_token.clone(),
         frontend_url: cfg.frontend_url.clone(),
         minio,
         invoice_email_enabled: cfg.invoice_email_enabled,
@@ -374,6 +381,8 @@ fn app(state: AppState) -> Router {
         .merge(school_billing::credit_router().route_layer(module("shop")))
         // Internal shop ledger: called by shop-services, open whatever the tenant's modules (data integrity).
         .merge(shop::router())
+        // TWSI billing its tenants (ADR 0034): Platform Console only, billed whatever the tenant's modules.
+        .merge(platform_billing::router())
         .with_state(state)
 }
 
@@ -421,6 +430,7 @@ pub(crate) mod module_guard_tests {
             notification_service_url: "http://127.0.0.1:1".into(),
             notification_internal_token: None,
             shop_internal_token: None,
+            platform_billing_token: None,
             frontend_url: "http://127.0.0.1".into(),
             minio: None,
             invoice_email_enabled: false,

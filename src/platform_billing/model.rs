@@ -16,10 +16,10 @@ pub const MODULES: [&str; 8] = [
 ];
 pub const CURRENCIES: [&str; 3] = ["IDR", "CAD", "USD"];
 /// Largest price in minor units (Rp 10 miliar, CAD/USD 100 million).
-const MAX_PRICE: i64 = 1_000_000_000_000;
-const MAX_STUDENTS: i64 = 100_000;
+pub(super) const MAX_PRICE: i64 = 1_000_000_000_000;
+pub(super) const MAX_STUDENTS: i64 = 100_000;
 
-fn text(v: &str, max: usize) -> bool {
+pub(super) fn text(v: &str, max: usize) -> bool {
     !v.trim().is_empty() && v.chars().count() <= max && !v.chars().any(char::is_control)
 }
 /// Starts with a letter, so the Console can write it into the registry `plan` (SIS `PLAN_KEY`).
@@ -36,7 +36,7 @@ pub fn tenant_id(v: &str) -> bool {
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
-fn date(v: &str) -> Option<NaiveDate> {
+pub(super) fn date(v: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(v, "%Y-%m-%d")
         .ok()
         .filter(|d| d.format("%Y-%m-%d").to_string() == v)

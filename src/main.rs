@@ -16,10 +16,10 @@ mod database;
 mod dto;
 mod handlers;
 mod models;
+mod platform_billing;
 mod repositories;
 mod routes;
 mod school_billing;
-mod platform_billing;
 mod school_invoice;
 mod services;
 mod shop;
@@ -52,6 +52,8 @@ pub struct AppState {
     pub shop_internal_token: Option<String>,
     /// `PLATFORM_BILLING_TOKEN`: the Platform Console BFF (ADR 0034); unset answers 503 on those routes.
     pub platform_billing_token: Option<String>,
+    /// `NOTIFICATION_RECIPIENT_ALLOWLIST` as configured: who may receive a TWSI invoice email (ADR 0034 B2).
+    pub notification_recipient_allowlist: Option<String>,
     pub frontend_url: String,
     pub minio: Option<MinioClient>,
     pub invoice_email_enabled: bool,
@@ -303,6 +305,7 @@ async fn main() {
         notification_internal_token: cfg.notification_internal_token.clone(),
         shop_internal_token: cfg.shop_internal_token.clone(),
         platform_billing_token: cfg.platform_billing_token.clone(),
+        notification_recipient_allowlist: cfg.notification_recipient_allowlist.clone(),
         frontend_url: cfg.frontend_url.clone(),
         minio,
         invoice_email_enabled: cfg.invoice_email_enabled,
@@ -431,6 +434,7 @@ pub(crate) mod module_guard_tests {
             notification_internal_token: None,
             shop_internal_token: None,
             platform_billing_token: None,
+            notification_recipient_allowlist: None,
             frontend_url: "http://127.0.0.1".into(),
             minio: None,
             invoice_email_enabled: false,

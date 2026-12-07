@@ -255,20 +255,25 @@ struct LineItem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Color(f32, f32, f32);
+pub(crate) struct Color(pub f32, pub f32, pub f32);
 
-struct Canvas {
+pub(crate) struct Canvas {
     commands: String,
 }
 
 impl Canvas {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             commands: String::new(),
         }
     }
 
-    fn rect(&mut self, x: f32, top: f32, width: f32, height: f32, color: Color) {
+    /// A one-page PDF of what was drawn, Helvetica only (no background, logo or detail pages).
+    pub(crate) fn pdf(&self) -> Vec<u8> {
+        build_pdf(self.commands.as_bytes(), None, None, &[])
+    }
+
+    pub(crate) fn rect(&mut self, x: f32, top: f32, width: f32, height: f32, color: Color) {
         let y = PAGE_HEIGHT - top - height;
         self.commands.push_str(&format!(
             "{:.3} {:.3} {:.3} rg {:.2} {:.2} {:.2} {:.2} re f\n",
@@ -276,7 +281,15 @@ impl Canvas {
         ));
     }
 
-    fn line(&mut self, x1: f32, top1: f32, x2: f32, top2: f32, width: f32, color: Color) {
+    pub(crate) fn line(
+        &mut self,
+        x1: f32,
+        top1: f32,
+        x2: f32,
+        top2: f32,
+        width: f32,
+        color: Color,
+    ) {
         self.commands.push_str(&format!(
             "{:.3} {:.3} {:.3} RG {:.2} w {:.2} {:.2} m {:.2} {:.2} l S\n",
             color.0,
@@ -304,7 +317,15 @@ impl Canvas {
         ));
     }
 
-    fn text(&mut self, x: f32, top: f32, size: f32, bold: bool, color: Color, value: &str) {
+    pub(crate) fn text(
+        &mut self,
+        x: f32,
+        top: f32,
+        size: f32,
+        bold: bool,
+        color: Color,
+        value: &str,
+    ) {
         let font = if bold { "F2" } else { "F1" };
         self.commands.push_str(&format!(
             "BT /{} {:.2} Tf {:.3} {:.3} {:.3} rg 1 0 0 1 {:.2} {:.2} Tm ({}) Tj ET\n",
@@ -319,7 +340,7 @@ impl Canvas {
         ));
     }
 
-    fn text_right(
+    pub(crate) fn text_right(
         &mut self,
         right: f32,
         top: f32,

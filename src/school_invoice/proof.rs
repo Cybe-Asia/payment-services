@@ -8,7 +8,7 @@ use axum::{
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-fn allowed(mime: &str, b: &[u8]) -> bool {
+pub(crate) fn allowed(mime: &str, b: &[u8]) -> bool {
     match mime {
         "application/pdf" => b.starts_with(b"%PDF-"),
         "image/png" => b.starts_with(b"\x89PNG\r\n\x1a\n"),

@@ -7,7 +7,7 @@ mod http_acceptance_tests;
 pub mod model;
 mod parent_authority;
 pub(crate) mod payee;
-mod proof;
+pub(crate) mod proof;
 pub mod repository;
 #[cfg(test)]
 mod tests;

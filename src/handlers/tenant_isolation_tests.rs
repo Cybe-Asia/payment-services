@@ -72,6 +72,7 @@ async fn tenant_a_callers_cannot_name_tenant_b_records() {
         notification_internal_token: None,
         shop_internal_token: Some("shop-internal-token-for-isolation-test".into()),
         platform_billing_token: None,
+        notification_recipient_allowlist: None,
         frontend_url: "http://127.0.0.1".into(),
         minio: None,
         invoice_email_enabled: false,

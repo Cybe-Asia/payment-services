@@ -12,7 +12,7 @@ pub enum Error {
 }
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn unavailable(e: impl std::fmt::Debug) -> Error {
+pub(super) fn unavailable(e: impl std::fmt::Debug) -> Error {
     tracing::error!(error = ?e, "platform billing graph call failed");
     Error::Unavailable
 }
@@ -28,6 +28,22 @@ pub async fn init(graph: &Graph) -> Result<()> {
             "tenant_id",
         ),
         ("platform_billing_audit_id", "PlatformBillingAudit", "id"),
+        ("platform_seller_id", "PlatformSeller", "seller_id"),
+        ("platform_invoice_id", "PlatformInvoice", "id"),
+        ("platform_invoice_number", "PlatformInvoice", "number"),
+        ("platform_invoice_issue_key", "PlatformInvoice", "issue_key"),
+        ("platform_payment_id", "PlatformPayment", "id"),
+        ("platform_credit_note_id", "PlatformCreditNote", "id"),
+        (
+            "platform_credit_note_number",
+            "PlatformCreditNote",
+            "number",
+        ),
+        (
+            "platform_number_sequence_key",
+            "PlatformNumberSequence",
+            "key",
+        ),
     ] {
         graph
             .run(query(&format!(
@@ -36,12 +52,17 @@ pub async fn init(graph: &Graph) -> Result<()> {
             .await
             .map_err(unavailable)?;
     }
-    graph
-        .run(query(
-            "CREATE INDEX platform_billing_audit_tenant IF NOT EXISTS FOR (n:PlatformBillingAudit) ON (n.tenant_id)",
-        ))
-        .await
-        .map_err(unavailable)?;
+    for (name, label) in [
+        ("platform_billing_audit_tenant", "PlatformBillingAudit"),
+        ("platform_invoice_tenant", "PlatformInvoice"),
+    ] {
+        graph
+            .run(query(&format!(
+                "CREATE INDEX {name} IF NOT EXISTS FOR (n:{label}) ON (n.tenant_id)"
+            )))
+            .await
+            .map_err(unavailable)?;
+    }
     // TENANT-001 keeps every module: an internal subscription, created once (ADR 0034 §9).
     let record = serde_json::to_string(&SubscriptionRecord::internal()).map_err(unavailable)?;
     graph
@@ -51,7 +72,7 @@ pub async fn init(graph: &Graph) -> Result<()> {
 }
 
 /// Lock, compare the version, write the record and its audit entry; returns a row only when written.
-fn write(
+pub(super) fn write(
     label: &str,
     key: &str,
     id: &str,
@@ -60,7 +81,11 @@ fn write(
     actor: &str,
     kind: &str,
 ) -> Query {
-    let tenant = if kind == "plan" { "" } else { "tenant_id:$id," };
+    let tenant = if kind == "subscription" {
+        "tenant_id:$id,"
+    } else {
+        ""
+    };
     query(&format!(
         "MERGE (n:{label} {{{key}:$id}}) ON CREATE SET n.version=0 \
          SET n._lock=coalesce(n._lock,0)+1 \
@@ -104,7 +129,13 @@ async fn stored_version(graph: &Graph, label: &str, key: &str, id: &str) -> Resu
     })
 }
 
-async fn written(graph: &Graph, q: Query, label: &str, key: &str, id: &str) -> Result<()> {
+pub(super) async fn written(
+    graph: &Graph,
+    q: Query,
+    label: &str,
+    key: &str,
+    id: &str,
+) -> Result<()> {
     let mut rows = graph.execute(q).await.map_err(unavailable)?;
     match rows.next().await.map_err(unavailable)? {
         Some(_) => Ok(()),
@@ -222,7 +253,7 @@ pub async fn audit(graph: &Graph, tenant: &str) -> Result<Vec<Value>> {
     let q = query(
         "MATCH (a:PlatformBillingAudit {tenant_id:$tenant}) \
          RETURN a.id AS id, a.action AS action, a.target_id AS target, a.before AS before, a.after AS after, \
-                a.actor AS actor, a.at AS at ORDER BY a.at DESC, a.id LIMIT 50",
+                a.actor AS actor, a.reason AS reason, a.at AS at ORDER BY a.at DESC, a.id LIMIT 50",
     )
     .param("tenant", tenant);
     let mut rows = graph.execute(q).await.map_err(unavailable)?;
@@ -241,6 +272,7 @@ pub async fn audit(graph: &Graph, tenant: &str) -> Result<Vec<Value>> {
             "before": json_of(&row, "before"),
             "after": json_of(&row, "after"),
             "actor": row.get::<String>("actor"),
+            "reason": row.get::<String>("reason"),
             "at": row.get::<String>("at"),
         }));
     }

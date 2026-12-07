@@ -82,6 +82,7 @@ async fn actual_owner_http_proof_receipt_and_scope_denials() {
         notification_internal_token: None,
         shop_internal_token: None,
         platform_billing_token: None,
+        notification_recipient_allowlist: None,
         frontend_url: "http://127.0.0.1".into(),
         minio: Some(minio.clone()),
         invoice_email_enabled: false,

@@ -46,7 +46,12 @@ Postgres table named in source has no row here. Checked against source on 2026-1
 | `PaymentProof` | yes | `parent: Payment via HAS_PROOF` | yes | 2 | no `tenant_id` (`payment_repository.rs:947`); `object_key` names the encrypted object (step 1); also payer name/bank/reference |
 | `PaymentSettings` | yes | `tenant_id` | yes | 12 | one per tenant (`payment_settings_repository.rs:110`, `:199`): bank directory, QRIS image URL, method switches; no gateway keys |
 | `PlatformBillingAudit` | yes | `tenant_id` | yes | never | subscription entries carry `tenant_id`; `plan.*` entries have none (platform) (`platform_billing/repository.rs:57`); CYBE's billing record, retention not decided |
+| `PlatformCreditNote` | yes | `tenant_id` | yes | never | CYBE credit note against its invoice (`platform_billing/ledger.rs` `credit`); financial record, legal retention [user] |
+| `PlatformInvoice` | yes | `tenant_id` | yes | never | CYBE's invoice to the tenant (`platform_billing/ledger.rs` `issue`); buyer billing profile snapshot; legal retention [user] |
+| `PlatformNumberSequence` | yes | `none — platform` | no — product data | never | invoice/credit-note number counters per prefix and year (`platform_billing/ledger.rs` `NEXT`) |
+| `PlatformPayment` | yes | `tenant_id` | yes | never | payment the operator recorded (`platform_billing/ledger.rs` `record_payment`); `proof_object` names an encrypted object `platform-billing/{tenant_id}/{invoice}/{payment}`; legal retention [user] |
 | `PlatformPlan` | yes | `none — platform` | no — product data | never | CYBE price plans (`platform_billing/repository.rs:53`) |
+| `PlatformSeller` | yes | `none — platform` | no — product data | never | TWSI's own seller details (`platform_billing/ledger.rs` `put_seller`) |
 | `PlatformSubscription` | yes | `tenant_id` | yes | never | CYBE's subscription of the tenant (`platform_billing/repository.rs:53`); retention vs deletion not decided |
 | `PromotionCode` | no | `tenant_id` | — (exported by admission) | — | owner: admission-services |
 | `PromotionRule` | no | `parent: ReferenceCode via HAS_PROMOTION_RULE` | — (exported by admission) | — | owner: admission-services |
@@ -86,7 +91,7 @@ Postgres table named in source has no row here. Checked against source on 2026-1
 12. `PaymentSettings`.
 
 ## Dynamic labels
-- `src/platform_billing/repository.rs:53` `MERGE (n:{label} …)` writes `PlatformPlan` and `PlatformSubscription`.
+- `src/platform_billing/repository.rs` `MERGE (n:{label} …)` writes `PlatformPlan`, `PlatformSubscription` and `PlatformSeller`.
 - Schema loops `FOR (n:{label})` (constraints only, no records): `src/school_billing/repository.rs:41`,
   `src/school_invoice/repository.rs:125`, `src/shop/mod.rs:36`, `src/platform_billing/repository.rs:30`.
 All their labels also appear literally in source and have rows above.

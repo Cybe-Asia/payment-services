@@ -1,5 +1,9 @@
 //! TWSI's billing of its tenants (ADR 0034), slice B1: plans and subscriptions. Platform Console only, behind
 //! `PLATFORM_BILLING_TOKEN`; outside the tenant module guard. Contract: `docs/platform-billing.md`.
+mod document;
+pub mod invoice;
+mod invoices;
+pub mod ledger;
 pub mod model;
 pub mod repository;
 
@@ -7,7 +11,7 @@ use crate::AppState;
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use model::{PlanInput, PlanRecord, SubscriptionInput, SubscriptionRecord};
@@ -135,6 +139,7 @@ async fn subscriptions_of(
 ) -> std::result::Result<Vec<Value>, Failure> {
     let plans = repository::plans(g).await.map_err(failed)?;
     let subs = repository::subscriptions(g, tenant).await.map_err(failed)?;
+    let mut receivables = invoices::receivables(g).await?;
     Ok(subs
         .iter()
         .map(|(t, sub, st)| {
@@ -143,7 +148,9 @@ async fn subscriptions_of(
                 .as_deref()
                 .and_then(|id| plans.iter().find(|(p, ..)| p == id))
                 .map(|(_, p, _)| p);
-            subscription_json(t, sub, plan, st)
+            let mut v = subscription_json(t, sub, plan, st);
+            v["receivables"] = json!(receivables.remove(t).unwrap_or_default());
+            v
         })
         .collect())
 }
@@ -243,7 +250,37 @@ pub fn router() -> Router<AppState> {
             &format!("{P}/subscriptions/:tenant_id/audit"),
             get(get_audit),
         )
+        .route(
+            &format!("{P}/seller"),
+            get(invoices::get_seller).put(invoices::put_seller),
+        )
+        .route(
+            &format!("{P}/subscriptions/:tenant_id/invoice-draft"),
+            post(invoices::draft),
+        )
+        .route(
+            &format!("{P}/subscriptions/:tenant_id/invoices"),
+            get(invoices::list).post(invoices::issue),
+        )
+        .route(&format!("{P}/invoices/:id"), get(invoices::get_invoice))
+        .route(&format!("{P}/invoices/:id/pdf"), get(invoices::pdf))
+        .route(
+            &format!("{P}/invoices/:id/payments/:payment_id/proof"),
+            get(invoices::proof),
+        )
+        .route(
+            &format!("{P}/invoices/:id/credit-notes"),
+            post(invoices::credit),
+        )
+        .route(&format!("{P}/invoices/:id/void"), post(invoices::void))
+        .route(&format!("{P}/invoices/:id/email"), post(invoices::email))
+        .route(&format!("{P}/export"), get(invoices::export))
         .layer(DefaultBodyLimit::max(16 * 1024))
+        // After the 16 KB default, so the proof upload's own limit is the one the handler sees.
+        .route(
+            &format!("{P}/invoices/:id/payments"),
+            post(invoices::record_payment).layer(DefaultBodyLimit::max(11 * 1024 * 1024)),
+        )
 }
 
 #[cfg(test)]

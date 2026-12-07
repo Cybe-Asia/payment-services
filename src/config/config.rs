@@ -41,6 +41,7 @@ pub struct Config {
     /// Shared secret shop-services sends as `X-Internal-Token`; unset or under 32 characters
     /// keeps the Shop ledger routes closed.
     pub shop_internal_token: Option<String>,
+    pub platform_billing_token: Option<String>,
     pub frontend_url: String,
     pub invoice_email_enabled: bool,
     pub admissions_automation_enabled: bool,
@@ -137,6 +138,10 @@ pub fn load() -> Config {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| value.len() >= 32);
+    let platform_billing_token = env::var("PLATFORM_BILLING_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| value.len() >= 32);
     let frontend_url =
         env::var("FRONTEND_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
 
@@ -176,6 +181,7 @@ pub fn load() -> Config {
         notification_service_url,
         notification_internal_token,
         shop_internal_token,
+        platform_billing_token,
         frontend_url,
         invoice_email_enabled: env::var("INVOICE_EMAIL_ENABLED").as_deref() == Ok("true"),
         admissions_automation_enabled: env::var("ADMISSIONS_AUTOMATION_ENABLED").as_deref()
